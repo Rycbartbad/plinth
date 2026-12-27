@@ -53,6 +53,7 @@ cargo test -p plinth-runtime  --lib      # hardware, downloads, settings
 cargo test -p plinth-engines  --lib      # engine adapters, supervisor, gateway
 cargo test -p plinth-hub      --lib      # judging a model from its headers
 cargo test -p plinth-cli      --lib      # the command line
+cargo test -p plinth-chatstore --lib     # saved conversations
 ```
 
 The commands are the same on Windows and Linux. Some `plinth-engines` tests start a stand-in engine that `--lib` does not
@@ -73,6 +74,8 @@ CI runs on Windows (`.github/workflows/ci.yml`) and Linux (`ci-linux.yml`). The 
 Windows: cargo test -p plinth-runtime -p plinth-engines -p plinth-cli --lib
 Linux:   cargo test -p plinth-core -p plinth-runtime -p plinth-engines -p plinth-cli -p plinth-hub --lib
 ```
+
+Both jobs also run `cargo test -p plinth-chatstore --lib`, in a step of its own.
 
 Both jobs then run, by name, the integration tests that need no real engine, model or GPU: `engine_order`, `contract_v1`,
 `runner`, `registry`, `gateway_instances` and `instances_gateway_lock` of `plinth-engines`, and a few command-line tests of
@@ -142,6 +145,7 @@ templates.
 | `crates/plinth-engines` | the four engine adapters, process supervisor, local gateway |
 | `crates/plinth-audio-host` | a separate process for local speech (sherpa-onnx); not in the installer |
 | `crates/plinth-cli` | `plinth` (`plinth.exe` on Windows), the command line for people and for agents |
+| `crates/plinth-chatstore` | the saved conversations of the chat page (SQLite); only the desktop app uses it |
 | `crates/plinth-desktop` | the Tauri 2 app: Rust backend in `src/`, plain JS interface in `ui/` |
 | `docs/` | user guides, architecture notes, the CLI contract, release records |
 | `docs/readme/` | the pictures in the READMEs, and the script and words they are drawn from |

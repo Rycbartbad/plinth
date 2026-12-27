@@ -39,6 +39,24 @@ and `libglvnd0` packages. Their copyright and license text ship inside the packa
 `licenses/libglvnd-MIT.txt` (next to `licenses/THIRD-PARTY-NOTICES.txt`, which is generated from `Cargo.lock` and does
 not cover system libraries). The `.deb` does not bundle them; it depends on the distribution packages instead.
 
+## SQLite (the saved chat conversations)
+
+`plinth-chatstore`, which only `plinth-desktop` uses, stores conversations in SQLite through `rusqlite` with its `bundled`
+feature: the C source that comes in `libsqlite3-sys` is compiled into the app, and no SQLite of the system is loaded. SQLite
+itself is in the public domain (<https://www.sqlite.org/copyright.html>). The crates it brings, all with their license files in
+the package and their texts in the notices:
+
+| Crate | License | What it is |
+|---|---|---|
+| `rusqlite` 0.44.0 | `MIT` | the Rust interface to SQLite |
+| `libsqlite3-sys` 0.41.0 | `MIT` | the bindings and the SQLite 3.55.0 source |
+| `fallible-iterator` 0.3.0 | `MIT/Apache-2.0` | used by `rusqlite` |
+| `fallible-streaming-iterator` 0.1.9 | `MIT/Apache-2.0` | used by `rusqlite` |
+| `vcpkg` 0.2.15 | `MIT/Apache-2.0` | build script only, not linked in, so not in the notices |
+
+`Cargo.lock` pins the version. It must stay at SQLite 3.51.3 or later, the first with the fix for the WAL-reset bug; the store
+refuses to open with an older one.
+
 ## Website
 
 The site in `site/` serves everything itself and carries these third-party files:
