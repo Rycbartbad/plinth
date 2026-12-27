@@ -55,10 +55,14 @@ function attachBlocked(c) {
   const st = attachSessions.get(c);
   return !!st && (st.active > 0 || st.entries.length > 0);
 }
+// A set of files belongs to a *holder*: a conversation, for its composer, or its `editing`, for the message that is edited.
+const inView = (c) => S.chat === c || S.chat.editing === c;
+const areaOf = (c) => $(S.chat.editing === c ? '#chat-edit-files' : '#chat-attach-area');
+const fieldOf = (c) => $(S.chat.editing === c ? '#chat-edit' : '#chat-in');
 /** Toast only for the same local session while its Chat view is actually visible; UI failure cannot break state flow. */
 function notifyAttach(c, problem) {
   try {
-    if (S.chat === c && local() && el() && !el().hidden) toast(t(problem.key, problem.params), 'error');
+    if (inView(c) && local() && el() && !el().hidden) toast(t(problem.key, problem.params), 'error');
   } catch {}
 }
 /** Give pre-staged attachments earlier selection ordinals than new reads in this session. */
@@ -161,12 +165,14 @@ function thinkHtml(m, i, shell) {
 /** `shell` leaves out the two parts that stream (the thinking and the answer): patchMessage puts those in place itself. */
 export function msgHtml(m, i, shell = false) {
   // _new is set once, when the message is pushed: the bubble rises as it arrives, and a streamed patch never re-enters.
-  const refused = m.refused && m.role === 'user' ? `<p class="t-meta">${t('chats.refused')}</p>` : '';
+  const refused = (m.refused && m.role === 'user' ? `<p class="t-meta">${t('chats.refused')}</p>` : '')
+    + (chats.hasEdit(S.chat, m.id) ? `<p class="t-meta">${t('chats.unsent_edit')}</p>` : '');
   const live = m.done === false;
   const open = `<div class="msg ${m.role}${live ? ' live' : ''}${m._new ? ' enter' : ''}${m.refused ? ' refused' : ''}"${live ? ' aria-busy="true"' : ''}>`;
   // what the person typed stays exactly what they typed
+  if (m.role === 'user' && S.chat.editing && S.chat.editing.id === m.id) return editHtml(S.chat);
   if (m.role === 'user') return `${open}<span class="who">${t('chat.you')}</span><p>${esc(m.content)}</p>${attachmentsHtml(m)}${refused}</div>`;
-  const ended = m.cancelled ? t('chat.stopped') : m.interrupted ? `<span class="t-meta">${t('chats.cut_off')}</span>` : m.failed ? `<span class="t-meta">${t('chats.reply_failed')}</span>` : '';
+  const ended = m.cancelled ? t('chat.stopped') : m.interrupted ? `<span class="t-meta">${t('chats.cut_off')}</span>` : m.failed ? `<span class="t-meta">${t('chats.reply_failed')}</span>` : m.finish_reason === 'length' ? `<span class="t-meta">${t('chats.at_limit')}</span>` : '';
   const tail = live && !m.content ? '<span class="caret"></span>' : ended;
   return `${open}<span class="who">${esc(m.model || S.instance.name || t('common.models'))}</span>${thinkHtml(m, i, shell)}`
     + `<div class="md" data-keep>${shell ? '' : blocksOf(m).blocks.join('')}</div>${tail ? `<p class="msg-tail">${tail}</p>` : ''}${attachmentsHtml(m)}${refused}</div>`;
@@ -196,17 +202,69 @@ function statsHtml(m, i) {
   return `<span>${line}</span>${all}`;
 }
 
+/** The editor in place of a message of the person. Its field and its files are left alone by a redraw. */
+const editLocked = (c) => !sendable(c) || attachBlocked(c.editing);
+function editHtml(c) {
+  const e = c.editing;
+  return `<div class="msg user editing"><textarea class="input" id="chat-edit" data-keep rows="2" aria-label="${ta('chats.edit_label')}">${esc(e.draft)}</textarea>
+    <div id="chat-edit-files" data-keep></div>
+    <div class="edit-foot"><button type="button" class="icon-btn" data-action="chat-attach" aria-label="${ta('chat.attach_a_file')}" title="${ta('chat.attach_a_file')}">${ico('attach', true)}</button>
+      <button type="button" class="btn btn-ghost sm" data-action="chats-edit-cancel">${t('common.cancel')}</button>
+      <button type="button" class="btn btn-primary sm" id="chat-edit-send" data-action="chats-edit-send"${editLocked(c) ? ' disabled' : ''}>${ico('send', true)}<span>${t('common.send')}</span></button></div></div>`;
+}
+
+/** ‹2/3›: which version of this message is shown, and the way to the others. */
+function versionsHtml(c, m) {
+  const all = m.siblings || [], at = all.indexOf(m.id);
+  if (all.length < 2 || at < 0) return '';
+  const off = chats.occupied(c) || lockedAway(c);
+  const step = (to, icon, label) => `<button type="button" class="icon-btn" data-action="chats-version" data-from="${m.id}" data-id="${all[to] ?? ''}" aria-label="${label}" title="${label}"${off || all[to] == null ? ' disabled' : ''}>${ico(icon, true)}</button>`;
+  return `<span class="versions" role="group" aria-label="${ta('chats.version_of', { at: at + 1, all: all.length })}">${step(at - 1, 'chevron-left', ta('chats.version_before'))}<span aria-hidden="true">${at + 1}/${all.length}</span>${step(at + 1, 'chevron-right', ta('chats.version_after'))}</span>`;
+}
+/** Whether nothing in this conversation can be changed: the saved ones are those of a newer Plinth. */
+const lockedAway = (c) => !c.temporary && chats.readOnly();
+const isLast = (c, m) => m === c.messages?.at(-1);
+/** A question that was refused is not sent again, so there is nothing to answer once more. */
+function canRepeat(c, i) { const q = c.messages[chats.questionOf(c, i)]; return sendable(c) && !!q && !q.refused; }
+/** The backend goes on only with a reply that ended too early and has words. */
+const canGoOn = (c, m) => isLast(c, m) && (m.cancelled || m.interrupted || m.finish_reason === 'length') && !!m.content.trim();
+
+/** What can be done with a message, all of it: `[action, icon, label, off]`. */
+function choices(c, m, i) {
+  if (m.role === 'user') {
+    return [
+      ['chat-copy', 'copy', t('chats.copy_text'), !m.content],
+      ['chats-edit', 'edit', t('chats.edit'), !sendable(c)],
+      ['chats-delete-message', 'trash', t('chats.delete'), lockedAway(c) || c.sending || !!c.doing],
+    ];
+  }
+  return [
+    ['chat-copy', 'copy', t('common.copy'), !m.content],
+    ['chats-regenerate', 'refresh', t('chats.regenerate'), !canRepeat(c, i)],
+    ['chats-fork', 'fork', t('chats.fork'), lockedAway(c)],
+    ['chats-delete-message', 'trash', t('chats.delete'), lockedAway(c) || c.sending || !!c.doing],
+  ];
+}
+/** The line under a message. The last reply shows its buttons; those of the others come with the pointer or the focus, and where
+ *  nothing can hover the "…" is always there and has them all. The versions are always seen, so they are at the edge the message
+ *  is at: after the figures of a reply, and last under a question. */
+function footHtml(m, i) {
+  const c = S.chat;
+  if (m.id == null || m.done === false || (c.editing && c.editing.id === m.id)) return '';
+  const button = (action, icon, label, off, title = label) => `<button type="button" class="btn btn-ghost sm quick" data-action="${action}" data-id="${m.id}" title="${esc(title)}"${off ? ' disabled' : ''}>${ico(icon, true)}<span>${label}</span></button>`;
+  const quick = m.role === 'user'
+    ? button('chats-edit', 'edit', t('chats.edit'), !sendable(c))
+    : (canGoOn(c, m) ? button('chats-continue', 'resume', t('chats.go_on'), !sendable(c)) : '')
+      + (m.content ? button('chat-copy', 'copy', t('common.copy'), false, t('chat.copy_reply')) : '')
+      + button('chats-regenerate', 'refresh', t('chats.regenerate'), !canRepeat(c, i));
+  const versions = versionsHtml(c, m), actions = `<span class="msg-actions">${quick}<button type="button" class="icon-btn" data-action="chats-message-menu" data-id="${m.id}" aria-haspopup="menu" aria-label="${ta('chats.more_actions')}">${ico('more', true)}</button></span>`;
+  return m.role === 'user' ? actions + versions : versions + actions;
+}
+
 export function replyHtml(m, i, shell = false) {
-  const bubble = msgHtml(m, i, shell);
-  if (m.role !== 'assistant') return bubble;
-  // only the last reply: an earlier one would take what came after it out of view
-  const retry = (m.failed || m.interrupted) && m === S.chat.messages?.at(-1) && !S.chat.error && !chats.occupied(S.chat)
-    ? `<button type="button" class="btn btn-ghost sm" data-action="chat-retry">${ico('refresh', true)}<span>${t('chats.try_again')}</span></button>`
-    : '';
-  const copy = m.done !== false && m.content
-    ? `<button type="button" class="btn btn-ghost sm reply-copy" data-action="chat-copy" data-i="${i}" title="${ta('chat.copy_reply')}">${ico('copy', true)}<span>${t('common.copy')}</span></button>`
-    : '';
-  return `<div class="reply-block">${bubble}<div class="reply-foot"><div class="reply-stats" role="group" aria-label="${ta('chat.reply_stats')}">${statsHtml(m, i)}</div>${retry}${copy}</div></div>`;
+  const bubble = msgHtml(m, i, shell), last = isLast(S.chat, m) ? ' last' : '';
+  if (m.role !== 'assistant') return `<div class="ask-block">${bubble}<div class="msg-foot">${footHtml(m, i)}</div></div>`;
+  return `<div class="reply-block${last}">${bubble}<div class="msg-foot"><div class="reply-stats" role="group" aria-label="${ta('chat.reply_stats')}">${statsHtml(m, i)}</div>${footHtml(m, i)}</div></div>`;
 }
 
 /** One pending or failed attachment row; a failed row renders its own stored refusal reason. */
@@ -234,19 +292,20 @@ function attachmentAreaHtml(c) {
 }
 /** What the area shows, without the bytes: a picture is megabytes of text, and that is not built again for every redraw. */
 const filesKey = (c) => JSON.stringify([getLang(), (c.attachments || []).map((a) => [a.name, a.size, !!a.url]), (attachSessions.get(c)?.entries || []).map((e) => [e.id, e.status]), c.attachError]);
-let filesDrawn = { area: null, key: null };
+const filesDrawn = new WeakMap(); // area -> key
 function drawFiles(c) {
-  const area = $('#chat-attach-area'), key = filesKey(c);
-  if (!area || (filesDrawn.area === area && filesDrawn.key === key)) return;
-  filesDrawn = { area, key };
+  const area = areaOf(c), key = filesKey(c);
+  if (!area || filesDrawn.get(area) === key) return;
+  filesDrawn.set(area, key);
   area.innerHTML = attachmentAreaHtml(c);
 }
 /** Patch only the attachment area/space/controls, never textarea/draft/focus; a DOM refresh error cannot strand state. */
 function refreshAttachments(c) {
-  if (S.chat !== c || !local()) return;
+  if (!inView(c) || !local()) return;
   try {
     if (!el() || el().hidden) return;
     drawFiles(c);
+    if (S.chat !== c) { const b = $('#chat-edit-send'); if (b) b.disabled = editLocked(S.chat); return; }
     const locked = attachBlocked(c);
     const send = $('#chat-send');
     if (send && send.dataset?.action === 'chat-send') {
@@ -308,7 +367,8 @@ function notesHtml(c) {
   const unsaved = c.unsaved
     ? `<div class="notice caution" role="alert">${ico('warning')}<div class="grow"><p class="t-item">${t('chats.unsaved')}</p><p class="t-meta">${esc(errParts(c.unsaved.error).what)} ${t('chats.unsaved_note')}</p></div></div>`
     : '';
-  const loading = c.loadError ? `${errorBlock({ ...c.loadError, noReport: true })}<div class="chips"><button type="button" class="btn btn-outline sm" data-action="chats-reload">${t('chats.try_again')}</button></div>` : '';
+  const failed = c.loadError?.stale ? { what: t('chats.stale'), why: t('chats.stale_note') } : c.loadError;
+  const loading = failed ? `${errorBlock({ ...failed, noReport: true })}<div class="chips"><button type="button" class="btn btn-outline sm" data-action="chats-reload">${t('chats.try_again')}</button></div>` : '';
   return `${loading}${unsaved}${c.compactError ? errorBlock({ ...c.compactError, next: [] }) : ''}${c.error && !same ? errorBlock(c.error, ERROR_ACTIONS) : ''}${why}`;
 }
 
@@ -672,10 +732,21 @@ function drawList(l) {
   if (shownView && shownView !== c) shownView.scroll = l.scrollHeight - l.scrollTop - l.clientHeight < 36 ? null : l.scrollTop;
   const other = shownView !== c;
   if (!other) follow.before();
+  const stood = l.scrollTop;
+  // Something was done to a message: it stays where it is on the screen, and what is above it does not change.
+  const anchor = !other && c.hold > 0 ? nodes.get(c.messages[c.hold - 1]) : null, top = anchor?.isConnected ? anchor.getBoundingClientRect().top : null;
   if (c.jump != null) { const i = c.messages.findIndex((m) => m.id === c.jump); if (i >= 0) c.from = Math.min(c.from ?? Infinity, Math.max(0, i - 3)); }
   syncRows(l, entries(c));
   shownView = c;
-  if (other) { l.scrollTop = c.scroll ?? l.scrollHeight; follow.moved(); } else follow.after();
+  if (other) { l.scrollTop = c.scroll ?? l.scrollHeight; follow.moved(); }
+  else if (c.hold != null) {
+    follow.hold(stood);
+    // more of what came before may have been drawn above it
+    const moved = top == null ? 0 : anchor.getBoundingClientRect().top - top;
+    if (Math.abs(moved) >= 1) follow.hold(stood + moved);
+  } else follow.after();
+  c.hold = null;
+  if (c.editing) drawFiles(c.editing);
   if (c.jump != null && c.loaded) jumpTo(c, l, follow);
   for (const m of c.messages.slice(c.from)) for (const a of m.attachments || []) if (a.kind === 'image' && !a.url && a.hash) fetchPicture(c, a);
 }
@@ -712,7 +783,12 @@ function showEarlier() {
   // at the top the button is gone, and the focus must not go with it
   if (hadFocus && !c.from) { const node = nodes.get(first); node?.setAttribute('tabindex', '-1'); node?.focus({ preventScroll: true }); }
 }
-document.addEventListener('scroll', (e) => { if (e.target?.id === 'chat-list' && e.target.scrollTop < 240 && S.chat.from && shownView === S.chat) showEarlier(); }, true);
+document.addEventListener('scroll', (e) => {
+  const l = e.target;
+  if (l?.id !== 'chat-list') return;
+  followerOf(l).scrolled();
+  if (l.scrollTop < 240 && S.chat.from && shownView === S.chat) showEarlier();
+}, true);
 // the options of the head close like a menu: on a click elsewhere, or with Escape
 document.addEventListener('click', (e) => { const d = $('#chat-settings'); if (d?.open && !d.contains(e.target)) d.open = false; });
 
@@ -750,7 +826,7 @@ function say(text) {
 }
 /** Copies and says so, on the button and aloud. When the clipboard refuses, the text is selected for Ctrl+C instead. */
 async function copyFrom(b, text, node) {
-  if (await copyText(text)) { markCopied(b); say(t('common.copied')); return; }
+  if (await copyText(text)) { if (b) markCopied(b); else toast(t('common.copied')); say(t('common.copied')); return; }
   const range = document.createRange();
   range.selectNodeContents(node);
   getSelection().removeAllRanges();
@@ -793,6 +869,20 @@ export async function send(text, files = [], typed = true) {
   const c = S.chat;
   if (!local() || (!text.trim() && !files.length) || attachBlocked(c) || !sendable(c)) return false;
   return chats.send(c, text, files, typed);
+}
+
+function cancelEdit() {
+  const c = S.chat, i = c.messages.findIndex((m) => m.id === c.editing?.id);
+  chats.endEdit(c);
+  nodes.get(c.messages[i])?.querySelector('[data-action="chats-edit"]')?.focus({ preventScroll: true });
+}
+function sendEdit() {
+  const c = S.chat, e = c.editing;
+  if (!e || editLocked(c)) return;
+  if (!e.draft.trim() && !e.attachments.length) return bad($('#chat-edit'));
+  const request = chats.sendEdit(c);
+  $('#chat-in')?.focus({ preventScroll: true });
+  return request;
 }
 
 /* ---------- files ---------- */
@@ -887,14 +977,13 @@ async function runAttachmentJob(job) {
       st.active = Math.max(0, st.active - 1);
     }
     releaseAttachSlot(job);
-    if (S.chat === c && !entry.cancelled) refreshAttachments(c);
+    if (inView(c) && !entry.cancelled) refreshAttachments(c);
   }
 }
 
 /** Adds files picked/dropped/pasted. Valid files synchronously reserve visible entries, then queued reads start. */
-async function addFiles(files) {
-  if (!local() || !files?.length) return;
-  const c = S.chat;
+async function addFiles(files, c = S.chat) {
+  if (!local() || !files?.length || c.gone) return;
   const st = attachSession(c);
   c.reading = () => attachBlocked(c); // chats.js keeps a conversation while its files are read
   ensureAttachmentOrders(c, st);
@@ -929,9 +1018,13 @@ async function addFiles(files) {
   }
   if (refused === null && added > 0 && !st.entries.some((e) => e.status === 'failed')) c.attachError = null;
   refreshAttachments(c);
-  $('#chat-in')?.focus();
+  fieldOf(c)?.focus();
   pumpAttachQueue(c, st);
 }
+
+/** Who gets a file that is picked, dropped or pasted at `node`. */
+const holderAt = (node) => (S.chat.editing && node?.closest?.('.editing') ? S.chat.editing : S.chat);
+let pickFor = null;
 
 /* A drop anywhere on the chat card attaches; the window's own handler is off (tauri.conf.json dragDropEnabled:
    false), so the page sees the files instead of Tauri swallowing the drop. */
@@ -948,7 +1041,7 @@ document.addEventListener('drop', (e) => {
   if (!card || el().hidden || !carriesFiles(e)) return;
   e.preventDefault();
   card.classList.remove('dropping');
-  addFiles([...(e.dataTransfer?.files || [])]);
+  addFiles([...(e.dataTransfer?.files || [])], holderAt(e.target));
 });
 // A pasted picture (a screenshot, a copied image) is an attachment; pasted text stays the field's own business.
 document.addEventListener('paste', (e) => {
@@ -956,8 +1049,12 @@ document.addEventListener('paste', (e) => {
   const files = [...(e.clipboardData?.files || [])];
   if (!files.length) return;
   e.preventDefault();
-  addFiles(files);
+  addFiles(files, holderAt(e.target));
 });
+
+/** The message a button or an item of a menu was drawn for. The list may be another one by the time it is pressed, so it names the message
+ *  and not its place. */
+const messageOf = (b) => S.chat.messages.find((m) => m.id === Number(b.dataset.id));
 
 export const actions = {
   ...side.actions,
@@ -966,8 +1063,51 @@ export const actions = {
   'chats-use-running'() { return chats.useRunning(S.chat); },
   'chats-earlier'() { showEarlier(); },
   'chat-copy'(b) {
-    const m = S.chat.messages[Number(b.dataset.i)];
-    if (m?.content) return copyFrom(b, m.content, $('.md', b.closest('.reply-block')));
+    const m = messageOf(b), node = nodes.get(m);
+    if (!m?.content) return;
+    if (!b.closest('#chat-menu')) return copyFrom(b, m.content, $('.md', node));
+    side.closeMenu(); // its button is gone before it could say "Copied"
+    return copyFrom(null, m.content, $(m.role === 'user' ? 'p' : '.md', bubbleOf(node)));
+  },
+  'chats-message-menu'(b) {
+    const c = S.chat, m = messageOf(b);
+    if (!m) return;
+    // the buttons beside it are reached with a pointer, the keyboard and a screen reader; only where nothing hovers are they not shown
+    const beside = matchMedia('(hover: hover)').matches ? [...b.parentElement.querySelectorAll('.quick')].map((q) => q.dataset.action) : [];
+    side.openItems(b, choices(c, m, c.messages.indexOf(m)).filter(([action]) => !beside.includes(action)).map((x) => [...x, `data-id="${m.id}"`]));
+  },
+  async 'chats-version'(b) {
+    const c = S.chat, id = Number(b.dataset.id), after = b === b.parentElement.lastElementChild;
+    await chats.select(c, Number(b.dataset.from), id);
+    // the button went with the version it belonged to; the one in its place takes the focus, or its neighbour at the end
+    const now = [...(nodes.get(c.messages.find((m) => m.id === id))?.querySelectorAll('[data-action="chats-version"]') || [])];
+    if (S.chat === c && side.focusFree('.versions')) (now[after ? 1 : 0]?.disabled ? now[after ? 0 : 1] : now[after ? 1 : 0])?.focus({ preventScroll: true });
+  },
+  'chats-regenerate'(b) {
+    side.closeMenu();
+    return chats.again(S.chat, Number(b.dataset.id));
+  },
+  'chats-continue'() { return chats.goOn(S.chat, t('chats.continue_word')); },
+  async 'chats-edit'(b) {
+    side.closeMenu();
+    const c = S.chat;
+    await chats.beginEdit(c, Number(b.dataset.id));
+    if (S.chat !== c || !side.focusFree('#chat-menu, .msg-foot')) return;
+    const box = $('#chat-edit');
+    box?.focus({ preventScroll: true });
+    box?.setSelectionRange?.(box.value.length, box.value.length);
+  },
+  'chats-edit-cancel'() { cancelEdit(); },
+  'chats-edit-send'() { return sendEdit(); },
+  async 'chats-fork'(b) {
+    side.closeMenu();
+    const c = S.chat, shown = await chats.fork(c, Number(b.dataset.id), t('chats.fork_title', { title: side.nameOf(c.meta) }));
+    if (shown != null && side.focusFree()) $('#h-chat')?.focus(); // another page now: say its name, and do not leave the focus nowhere
+  },
+  async 'chats-delete-message'(b) {
+    side.closeMenu();
+    await chats.removeMessage(S.chat, Number(b.dataset.id), (count) => t('chats.deleted_messages', { count }));
+    side.focusUndo();
   },
   'chat-copy-code'(b) {
     const code = $('code', b.closest('.md-code'));
@@ -1050,18 +1190,16 @@ export const actions = {
     $('#chat-in')?.focus();
     await request;
   },
-  'chat-attach'() { $('#chat-file')?.click(); },
+  'chat-attach'(b) { pickFor = holderAt(b); $('#chat-file')?.click(); },
   'chat-unattach'(b) {
-    const next = removeAt(S.chat.attachments, Number(b.dataset.i));
-    if (next !== S.chat.attachments) {
-      S.chat.attachments = next;
-    }
-    S.chat.attachError = attachFailureProblem(attachSessions.get(S.chat));
-    render();
-    $('#chat-in')?.focus();
+    const c = holderAt(b);
+    c.attachments = removeAt(c.attachments, Number(b.dataset.i));
+    c.attachError = attachFailureProblem(attachSessions.get(c));
+    refreshAttachments(c);
+    fieldOf(c)?.focus();
   },
   'chat-attach-entry-remove'(b) {
-    const c = S.chat;
+    const c = holderAt(b);
     const st = attachSessions.get(c);
     const id = Number(b?.dataset?.id);
     if (!st) return;
@@ -1089,7 +1227,7 @@ export const actions = {
     }
     refreshAttachments(c);
     pumpAttachQueue(c, st);
-    $('#chat-in')?.focus();
+    fieldOf(c)?.focus();
   },
 };
 
@@ -1097,7 +1235,8 @@ export function onChange(e) {
   const box = e.target;
   if (!el()?.contains(box)) return;
   if (box.id === 'chat-file') {
-    addFiles([...(box.files || [])]);
+    addFiles([...(box.files || [])], pickFor && inView(pickFor) ? pickFor : S.chat);
+    pickFor = null;
     box.value = ''; // the same file can be chosen again after a removal
     return;
   }
@@ -1117,6 +1256,7 @@ export function onChange(e) {
 /** Keeps what was typed with its conversation. */
 export function onInput(e) {
   side.onInput(e);
+  if (e.target?.id === 'chat-edit' && S.chat.editing) S.chat.editing.draft = e.target.value;
   if (e.target?.id === 'chat-in') {
     S.chat.draft = e.target.value;
     side.put('chat-space', spaceHtml(S.chat));
@@ -1136,6 +1276,10 @@ async function save(chat) {
 
 export function onKey(e) {
   side.onKey(e);
+  if (e.target.id === 'chat-edit' && !composing(e)) {
+    if (e.key === 'Escape') { e.preventDefault(); cancelEdit(); return; }
+    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); void sendEdit(); return; }
+  }
   // a link of a reply has no href (its address is untrusted), so Enter is ours to handle
   if (e.key === 'Enter' && e.target.matches?.('[data-action="chat-link"]')) { e.preventDefault(); void openLink(e.target.dataset.url); return; }
   if (e.target.id === 'chat-in' && e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); actions['chat-send']($('#chat-send')); }
