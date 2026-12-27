@@ -96,7 +96,7 @@ The old addresses `#/tuning`, `#/assets`, `#/logs` and `#/feedback` are rewritte
 | 工作台 | Current model and engine, start/stop, VRAM and RAM rings, dedup saving, gateway address. Model-aware, not tied to one model. |
 | 模型 | Discover: search any Hugging Face repo or paste a link, starter picks by VRAM tier (4 / 8 / 12 / 16 / 24 GB), trending and most downloaded, folder import ("我已有模型文件"). Each card: plain verdict (能流畅运行 / 能运行但会慢一些 / 显存不够 / 暂不支持), estimated VRAM and disk, engine, verified or not, and a file (quant) picker with a recommended file. |
 | 准备 | Plan, then check → download or reuse → convert → start, with progress, pause, cancel, mirror fail-over. A plan that does not fit the disk disables the buttons and offers "换个存放位置" and "选更小的文件". |
-| 对话 | Streaming chat test page with tok/s and VRAM. |
+| 对话 | The conversations of this PC (`js/screens/chat/chats.js` talks to the `chats_*` commands below, `side.js` draws the list, `../chat.js` the open conversation). A list with search, pins, temporary conversations and undo; replies go on while another conversation or page is open. In a narrow window the list is a drawer. |
 | 参数 | Context, GPU layers, cache precision, flash attention, batch, threads, with a VRAM estimate and the exact command line. |
 | 资产 | Library with reuse and hard-link saving. |
 | 监控 | Two tabs. Live: model state pill (loading / ready / generating / idle / error), prefill and decode tok/s (latest and the average of the last 20), time to first token, context used vs max, and VRAM, RAM, GPU use, temperature and power with a 15-minute sparkline each. History: request table (time, client, local or other device, model, engine, tokens, TTFT, speeds, duration, result), 1 h / 24 h / 7 d / 30 d and per-model filters, requests, tokens and average-speed charts, CSV export through a save dialog. Charts are SVG drawn in `ui/js/charts.js`. The page updates once per sample and not while the window is hidden. A live strip on the 工作台 slab and the top status pill show VRAM and decode speed while generating and link here. |
@@ -200,7 +200,10 @@ are the host's, and an unknown field is refused. An error is the coded JSON of e
 - Listen all the time. An event can come before the answer of its command, or while `chats_get` is loading: keep it until the answer is
   there, then apply what is at or after the length the reply already has.
 - When the end of a reply cannot be saved, the last event has `save_error` and no `version`, and the conversation stays busy
-  (`chat_busy`) until `chats://saved` brings `{ conversation, reply, version }`.
+  (`chat_busy`) until `chats://saved` brings `{ conversation, reply, version }`. That event does not say again how the reply ended:
+  act on `status` when `save_error` comes, for `refused` as well.
+- A last piece that was lost leaves no gap to notice. After the last event without `save_error`, and after `chats://saved`, the page reads
+  the conversation once more with `chats_get`; what is saved is right. A command that changes the messages waits for that.
 - `chats://compact` carries `id` (the request) and `conversation`. While `done` is false: `pass`, `part` and `parts`, before each request.
   The last one has `done: true`, `sent`, and either the new `version` (the notes are saved), `cancelled` or `error`. It never mixes
   with `chat://delta`.
@@ -209,7 +212,8 @@ are the host's, and an unknown field is refused. An error is the coded JSON of e
   stand for yet. An answer that was cut off for its length (`finish_reason: "length"`) counts as complete: it stays as it is and can
   still be continued. A conversation writes a reply or is summarized, not both: the other command fails with `chat_compacting` or `chat_busy`.
 - The notes are saved once, when all of them are there; a stop, an error or quitting leaves nothing. A new title, a pin or another
-  branch does not matter meanwhile. Deleting one of the messages or the conversation ends it with `chat_compact_changed` at any time.
+  branch does not matter meanwhile. Deleting one of the messages the notes stand for, or the whole conversation, ends it with
+  `chat_compact_changed` at any time. Deleting the last question or its answer, or a message on another branch, does not.
 - Choosing another target or saving the service again keeps every further request from being sent, for the next part or the next pass:
   it ends with `chat_compact_changed` or `chat_service_changed`, and nothing is saved. The last request needs no other after it, so its
   answer is still saved when the service is saved again while it is out or after it came back, and when another target is chosen after it

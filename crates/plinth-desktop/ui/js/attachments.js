@@ -2,8 +2,8 @@
 // and the finished message show. No imports and no DOM, so tools/test-chat-attachments.mjs can load this file as a data
 // URL and pin the rules without a window.
 //
-// The page reads the file locally — a picker, a drop or a paste hands it the bytes — and sends the text or a `data:`
-// URL with the message. Nothing is uploaded: the only reader is the local engine, through the gateway on this PC.
+// The page reads the file locally — a picker, a drop or a paste hands it the bytes — into a `data:` URL and hands those bytes
+// to the backend with the message, which saves them with the conversation. Nothing is uploaded: the only reader is the local engine, through the gateway on this PC.
 //
 // These limits mirror `plinth_engines::attachments` (the backend checks them again, because the bytes of a message
 // reach the request builder from here). PDF and Office files are not read in this stage: a scan is refused with the
@@ -107,7 +107,7 @@ export const isTruncated = (a) => a?.kind === 'text' && Number(a.size) > ATTACH.
 
 /** The composer's preview chip: a thumbnail for a picture, the name and size for a file, and its remove button. */
 export function chipHtml(a, index, h) {
-  const face = a.kind === 'image'
+  const face = a.kind === 'image' && a.url
     ? `<img class="attach-thumb" src="${h.esc(a.url)}" alt="">`
     : `<span class="attach-glyph">${h.ico('file', true)}</span>`;
   const cut = isTruncated(a) ? ` · ${h.esc(h.t('chat.attachment_truncated', { size: h.size(ATTACH.include_bytes) }))}` : '';
@@ -116,12 +116,8 @@ export function chipHtml(a, index, h) {
 
 /** The chip a finished message keeps for one attachment: the picture itself once, or the file's name and size. */
 export function messageHtml(a, h) {
-  if (a.kind === 'image') return `<img class="msg-attach-img" src="${h.esc(a.url)}" alt="${h.esc(a.name)}" title="${h.esc(a.name)}">`;
+  // a saved picture is a name until its bytes are here
+  if (a.kind === 'image' && a.url) return `<img class="msg-attach-img" src="${h.esc(a.url)}" alt="${h.esc(a.name)}" title="${h.esc(a.name)}">`;
   const cut = isTruncated(a) ? ` · ${h.esc(h.t('chat.attachment_truncated', { size: h.size(ATTACH.include_bytes) }))}` : '';
   return `<span class="chip attach-file">${h.ico('file', true)}<span class="attach-name" title="${h.esc(a.name)}">${h.esc(a.name)}</span><span class="t-meta">${h.esc(h.size(a.size))}${cut}</span></span>`;
 }
-
-/** The value one message sends: the attachment as the page holds it, without a copy of its bytes. */
-export const wire = (a) => (a.kind === 'image'
-  ? { kind: a.kind, name: a.name, size: a.size, mime: a.mime, url: a.url }
-  : { kind: a.kind, name: a.name, size: a.size, mime: a.mime, text: a.text });
