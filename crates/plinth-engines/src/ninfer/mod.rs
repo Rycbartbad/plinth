@@ -1040,6 +1040,7 @@ impl NinferAdapter {
             command: prepared.build.server_exe.clone(),
             args,
             env,
+            env_clear: false,
             cwd: prepared.build.bin_dir.clone(),
             endpoint: Endpoint { port: prepared.port, health_path: "/health".into(), alias },
             files: Vec::new(),
@@ -1174,6 +1175,7 @@ mod tests {
             vram_free_mib: Some(12 * 1024),
             compute_capability: (vendor == GpuVendor::Nvidia).then_some((12, 0)),
             driver_version: None,
+            uuid: None,
         };
         HardwareFacts {
             gpus: vec![
