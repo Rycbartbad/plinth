@@ -35,13 +35,17 @@ async function call(cmd, req) {
 
 export const listen = (event, fn) => T.event.listen(event, (e) => fn(e.payload));
 
-// Even a failed readback can follow a successful mutation. Invalidate previews
-// before the operation and invalidate any selection started while it was pending.
+// A save or a removal is told twice, before and after, with the same `op`: who began it is known by that. The second event has what the
+// backend has saved as `profile` (null after a removal), or `failed`: then the write may have taken effect all the same.
 export const byokChanges = new EventTarget();
 async function mutateByok(cmd, req) {
-  byokChanges.dispatchEvent(new Event('change'));
-  try { return await call(cmd, req); }
-  finally { byokChanges.dispatchEvent(new Event('change')); }
+  const op = {}, tell = (more) => byokChanges.dispatchEvent(Object.assign(new Event('change'), { op }, more));
+  tell({ begins: true });
+  try {
+    const profile = await call(cmd, req);
+    tell({ profile: profile ?? null });
+    return profile;
+  } catch (e) { tell({ failed: true }); throw e; }
 }
 
 export const api = {
@@ -111,10 +115,6 @@ export const api = {
   audioHostStop: (req) => call('audio_host_stop', req),
   catalogRefresh: () => call('catalog_refresh'),
   byok: () => call('byok_get'),
-  prepareTurn: (keyRef, text) => call('byok_prepare_turn', { keyRef, text }),
-  reviewTurn: (id) => call('byok_review_turn', { id }),
-  cancelTurn: (id) => call('byok_cancel_turn', { id }),
-  checkByokTarget: (keyRef) => call('byok_check_target', { keyRef }),
   saveByok: (req) => mutateByok('byok_save', req),
   deleteByok: (keyRef) => mutateByok('byok_delete', { keyRef }),
   settings: () => call('settings_get'),
@@ -163,6 +163,7 @@ export const api = {
   chatsDeleteMessage: (id, message) => call('chats_delete_message', { id, message }),
   chatsUndoDeleteMessage: (id, deletion) => call('chats_undo_delete_message', { id, deletion }),
   chatsFork: (id, message, title) => call('chats_fork', { id, message, title }),
+  chatsModels: (key_ref) => call('chats_models', { key_ref }),
   chatsExport: (id, format) => call('chats_export', { id, format }),
   chatsImport: () => call('chats_import', {}),
   chatsCompact: (req) => call('chats_compact', req),

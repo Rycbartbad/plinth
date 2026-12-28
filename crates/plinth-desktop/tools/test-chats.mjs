@@ -9,7 +9,7 @@ import { beforeEach, test } from 'node:test';
 import { chatPage, gate, MODEL, TARGET } from './chat-harness.mjs';
 
 const h = await chatPage();
-const { S, chat, chats, fake, $, settle, act } = h;
+const { S, chat, chats, i18n, fake, $, settle, act } = h;
 const DAY = 86_400_000;
 
 beforeEach(async () => {
@@ -156,7 +156,6 @@ test('a reply goes on while another page is open, and is there on the way back',
   await h.say('go');
   fake.delta(c.id, 'one ');
   h.flush();
-  chat.destroy();
   h.view.hidden = true;
   fake.delta(c.id, 'two');
   h.flush();
@@ -931,11 +930,11 @@ test('without a running model the history can be read, searched and managed; onl
   const c = fake.seed({ title: 'T', target: TARGET, turns: [['q', 'needle']] });
   S.instance = { state: 'stopped' };
   await reopen(fake.status);
-  assert.match($('#chat-why').textContent, /Start a model first/);
+  assert.match($('#chat-why').textContent, /There is no model on this PC yet/);
   await act('chats-open', $(`.chat-row-main[data-id="${c.id}"]`));
   assert.deepEqual(h.texts(), ['q', 'needle']);
   assert.match($('#chat-why').textContent, /This conversation uses m\.gguf, and no model is running/);
-  assert.equal($('#chat-why').querySelector('[data-action="chats-use-running"]'), null, 'there is none to use');
+  assert.equal($('#chat-why').querySelector('[data-action="chat-pick-running"]'), null, 'there is none to use');
   await chats.find('needle');
   assert.equal(chats.search.items.length, 1);
   await chats.rename(c.id, 'Other');
@@ -956,9 +955,9 @@ test('a conversation for another model says which, and goes on with the running 
   assert.match($('#chat-why').textContent, /uses other\.gguf/);
   S.instance = { ...MODEL, name: '<img src=x>' };
   chat.update('instance');
-  assert.equal($('#chat-why [data-action="chats-use-running"]').textContent, 'Use <img src=x> instead');
+  assert.equal($('#chat-why [data-action="chat-pick-running"]').textContent, 'Use <img src=x> instead');
   assert.equal(h.calls('chats_set_target').length, 0);
-  await act('chats-use-running');
+  await act('chat-pick-running', $('#chat-why [data-action="chat-pick-running"]'));
   assert.deepEqual(h.calls('chats_set_target'), [{ id: c.id, target: { kind: 'local' } }]);
   assert.equal($('#chat-why'), null);
   await h.say('go on');
@@ -969,23 +968,73 @@ test('an imported conversation shows where it was from and waits for a choice', 
   await h.open([['q', 'a']], { target: null, imported_target: { kind: 'service', model: 'gpt-x', host: 'api.example.com' } });
   assert.match($('#chat-why').textContent, /imported\. It was with gpt-x at api\.example\.com/);
   assert.equal(h.calls('chats_set_target').length, 0);
-  assert.ok($('[data-action="chats-use-running"]'));
+  assert.ok($('#chat-why [data-action="chat-pick-running"]') && $('#chat-why [data-action="chat-models"]'));
 });
 
-/* ---------- the quiet line under a reply ---------- */
+/* ---------- the figures under a reply ---------- */
 
-test('a reply has one short line of figures, and all of them behind a button', async () => {
-  await h.open([['q', 'a', { usage: { ttft_ms: 84.2, total_tokens: 512, prefill_tps: 940.04, decode_tps: 61.3, completion_tokens: 431 } }], ['q', 'b', { usage: { tokens: 20, tok_s: 49.96, elapsed_ms: 900 } }], ['q', 'c']]);
-  const [measured, estimated, none] = $('#chat-list').children.filter((n) => n.matches('.reply-block')).map((n) => n.querySelector('.reply-stats'));
-  assert.equal(measured.textContent, '61.3 token/s · 431 token');
-  assert.equal(estimated.textContent, '≈ 50.0 token/s · ≈ 20 token');
-  assert.equal(none.textContent, '');
-  await act('chat-figures', measured.querySelector('button'));
-  const all = $('#chat-figures').textContent;
-  for (const part of ['measured', 'First token84 ms', 'Prefill940.0 token/s', 'Total512 token']) assert.ok(all.includes(part), part);
-  await act('chat-figures', estimated.querySelector('button'));
-  assert.ok($('#chat-figures').textContent.includes('Estimated'));
-  assert.ok($('#chat-figures').textContent.includes('First token—'), 'what nobody measured is not made up');
+/** The figures of every reply on the page as `[mark, { name: value }]`, or its words when there are none. Nothing is pressed for it. */
+const bars = () => $('#chat-list').querySelectorAll('.reply-block').map((n) => {
+  const [bar, ...more] = n.querySelectorAll('.reply-stats');
+  assert.ok(bar && !more.length, 'each reply has one');
+  // a rule of the owner: all of them, always, on the page itself (README.md, "Screens")
+  for (let up = bar; up && up !== $('#chat-list'); up = up.parentNode) assert.ok(!up.matches('details, [popover], [hidden], [aria-hidden="true"]'), 'the figures are not put away');
+  assert.equal(bar.querySelector('button, details'), null, 'and nothing has to be pressed to see them');
+  const values = bar.querySelectorAll('strong');
+  if (!values.length) return bar.textContent;
+  return [bar.querySelector('.badge').textContent, Object.fromEntries(values.map((v) => [v.parentNode.textContent.replace(v.textContent, '').trim(), v.textContent]))];
+});
+const ALL = { ttft_ms: 84.2041, total_tokens: 512, prefill_tps: 940.0449, decode_tps: 61.3, completion_tokens: 431, tokens: 400, tok_s: 55 };
+
+test('every reply shows all five figures with their names, the last one and the others, from the history as well', async () => {
+  await h.open([['q', 'a', { usage: ALL }], ['q', 'b', { usage: { tokens: 20, tok_s: 49.956, elapsed_ms: 900 } }], ['q', 'c'], ['q', 'd', { usage: ALL }]]);
+  const measured = ['measured', { 'First token': '84.204 ms', Total: '512 token', Prefill: '940.04 token/s', Decode: '61.30 token/s', Generated: '431 token' }];
+  assert.deepEqual(bars(), [measured, ['Estimated', { 'First token': '—', Total: '—', Prefill: '—', Decode: '≈ 49.96 token/s', Generated: '≈ 20 token' }], 'No timing data', measured]);
+  assert.match($('.reply-stats').getAttribute('title'), /A dash means no data/);
+  // read again after a restart
+  await chats.load(S.chat);
+  await settle();
+  assert.deepEqual(bars()[0], measured);
+  i18n.setLanguage('zh-CN');
+  try {
+    chat.render();
+    assert.deepEqual(bars()[0], ['实测', { 首字延迟: '84.204 ms', 累计: '512 token', 输入速度: '940.04 token/s', 输出速度: '61.30 token/s', 生成: '431 token' }]);
+    assert.equal(bars()[2], '暂无统计');
+  } finally { i18n.setLanguage('en'); chat.render(); }
+});
+
+test('a reply that was stopped or failed half way, and another version, have their figures too', async () => {
+  const c = await h.open([['q', 'a', { usage: ALL }]]);
+  for (const status of ['stopped', 'failed', 'interrupted']) {
+    await h.say('go');
+    fake.delta(c.id, 'half');
+    fake.end(c.id, status, { total_tokens: null, ...(status === 'failed' ? { error: { code: 'chat_failed', params: { status: 500 } } } : {}) });
+    await settle();
+    assert.deepEqual(bars().at(-1), ['Estimated', { 'First token': '100.500 ms', Total: '—', Prefill: '—', Decode: '≈ 50.00 token/s', Generated: '≈ 20 token' }], status);
+  }
+  await act('chats-version', $('#chat-list').querySelector('[data-action="chats-version"]') || (await (async () => {
+    await act('chats-regenerate', $('#chat-list').children[1].querySelector('[data-action="chats-regenerate"]'));
+    fake.end(c.id, 'done', { decode_tps: 10, completion_tokens: 5 });
+    await settle();
+    assert.equal(bars()[0][1].Decode, '10.00 token/s');
+    return $('#chat-list').children[1].querySelector('[data-action="chats-version"]');
+  })()));
+  assert.equal(bars()[0][1].Decode, '61.30 token/s', 'those of the version that is shown');
+});
+
+test('while a reply is written its figures grow in their places', async () => {
+  const c = await h.open([['q', 'a', { usage: ALL }]]);
+  await h.say('go');
+  assert.deepEqual(bars().at(-1), ['Generating', { 'First token': '—', Total: '—', Prefill: '—', Decode: '—', Generated: '—' }], 'the line is there from the start, so nothing moves when it fills');
+  const node = $('#chat-list').querySelectorAll('.reply-stats').at(-1), [first] = node.querySelectorAll('strong');
+  fake.delta(c.id, 'one', { tokens: 3, tok_s: 30.5 });
+  h.flush();
+  assert.deepEqual(bars().at(-1), ['Generating', { 'First token': '100.000 ms', Total: '—', Prefill: '—', Decode: '≈ 30.50 token/s', Generated: '≈ 3 token' }]);
+  assert.equal($('#chat-list').querySelectorAll('.reply-stats').at(-1), node);
+  assert.equal(node.querySelectorAll('strong')[0], first, 'only the numbers are exchanged');
+  fake.end(c.id, 'done', ALL);
+  await settle();
+  assert.equal(bars().at(-1)[0], 'measured');
 });
 
 /* ---------- summarizing ---------- */
