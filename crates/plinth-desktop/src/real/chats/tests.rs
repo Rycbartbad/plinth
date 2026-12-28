@@ -1190,7 +1190,6 @@ async fn files_are_sent_from_the_saved_copies() {
     // refused before anything is saved
     assert_eq!(code(rig.start(id, None, version, with(vec![new("a.pdf", "application/pdf", b"%PDF")])).await), Code::ChatAttachmentType);
     assert_eq!(code(rig.start(id, None, version, with(vec![new("a.png", "image/png", &vec![0; 10_000_001])])).await), Code::ChatAttachmentSize);
-    assert_eq!(code(rig.start(id, None, version, with((0..9).map(|_| new("a.txt", "", b"x")).collect())).await), Code::ChatAttachmentCount);
     assert!(rig.thread(id).await.is_empty());
 
     let t = rig.start(id, None, version, with(vec![new("p.jpg", "", b"\xff\xd8pic"), new("n.txt", "text/plain", b"notes")])).await.unwrap();
@@ -1233,6 +1232,56 @@ async fn files_are_sent_from_the_saved_copies() {
     server.nobody_comes().await;
 }
 
+/// Of a long document the pages that were chosen go out, and its whole text stays with the message for the next question.
+#[tokio::test]
+async fn a_text_that_is_only_kept_is_saved_and_not_sent() {
+    let (mut rig, server) = (rig(), Server::new().await);
+    rig.use_service(format!("http://{}", server.addr));
+    let (id, version) = rig.create(pick(None)).await;
+    let text = |name: &str, mime: &str, bytes: Vec<u8>| TurnFile::New { name: name.into(), mime: mime.into(), bytes };
+    // longer than a text that is sent may be
+    let files = vec![text("r.pdf.txt", "text/plain; plinth=kept", vec![b'k'; 5_000_000]), text("r.pdf p. 3.txt", "text/plain", b"page 3".to_vec())];
+    let t = rig.start(id, None, version, Op::Send { content: "sum up".into(), files }).await.unwrap();
+    let mut conn = server.next().await;
+    assert_eq!(conn.body["messages"][0]["content"], json!([{ "type": "text", "text": "sum up" }, { "type": "text", "text": "[File: r.pdf p. 3.txt (6 bytes)]\npage 3\n" }]));
+    conn.begin().await;
+    conn.say(json!({ "content": "done" })).await;
+    conn.end("stop").await;
+    rig.done(&t["request"]).await;
+    let saved = &rig.thread(id).await[0]["files"][0];
+    assert_eq!((&saved["mime"], &saved["size"]), (&json!("text/plain; plinth=kept"), &json!(5_000_000)));
+}
+
+/// Whatever is asked later goes by the saved files: a text that was only kept still stays here, also in an import, and a long one that was
+/// added when only its first 256,000 bytes went out goes out whole.
+#[tokio::test]
+async fn later_requests_have_saved_texts_whole_and_kept_ones_not_at_all() {
+    let (mut rig, server) = (rig(), Server::new().await);
+    rig.use_service(format!("http://{}", server.addr));
+    let (id, version) = rig.create(pick(None)).await;
+    let store = rig.store().await;
+    let text = |name: &str, mime: &str, bytes: String| TurnFile::New { name: name.into(), mime: mime.into(), bytes: bytes.into() };
+    let long = format!("{}the end", "x".repeat(300_000));
+    let files = vec![text("r.pdf.txt", "text/plain; plinth=kept", "only kept".into()), text("log.txt", "text/plain", long.clone())];
+    let t = store.begin_turn(TurnRequest { conversation: id, parent: None, expected_version: version, op: TurnOp::Send { content: "q".into(), files } }).unwrap();
+    store.finish(t.reply, Finish { content: Some("a".into()), ..Finish::new(Status::Done) }).unwrap();
+    let copy = store.import_json(store.export_json(id).unwrap().as_bytes()).unwrap().id;
+    cmds::set_target(&rig.app, copy, pick(None).unwrap()).await.unwrap();
+
+    let want = json!([{ "type": "text", "text": "q" }, { "type": "text", "text": format!("[File: log.txt (300007 bytes)]\n{long}\n") }]);
+    for id in [id, copy] {
+        let (question, reply) = (rig.thread(id).await[0]["id"].as_i64(), rig.thread(id).await[1]["id"].as_i64());
+        for (parent, op) in [(reply, say("more")), (question, Op::Regenerate)] {
+            let version = store.get(id).unwrap().version;
+            let t = rig.start(id, parent, version, op).await.unwrap();
+            let conn = server.next().await;
+            assert!(conn.body["messages"][0]["content"] == want, "{:.300}", conn.body);
+            conn.answer("500 Oops", "").await;
+            rig.done(&t["request"]).await;
+        }
+    }
+}
+
 /// Some models refuse a request in which two questions follow each other, and a reply that failed leaves just that behind.
 #[tokio::test]
 async fn questions_without_an_answer_between_them_are_sent_as_one() {
@@ -1249,7 +1298,6 @@ async fn questions_without_an_answer_between_them_are_sent_as_one() {
         ("two", vec![], json!("one\n\ntwo")),
         ("", vec![file("p.png".into(), b"pic")], json!([{ "type": "text", "text": "one\n\ntwo" }, picture])),
         ("three", texts(0..5), json!([{ "type": "text", "text": "one\n\ntwo\n\nthree" }, picture, part(0), part(1), part(2), part(3), part(4)])),
-        // more files than one message may have, but no message has too many
         ("four", texts(5..10), json!([{ "type": "text", "text": "one\n\ntwo\n\nthree\n\nfour" }, picture, part(0), part(1), part(2), part(3), part(4), part(5), part(6), part(7), part(8), part(9)])),
     ];
     let (count, mut parent) = (steps.len(), None);
