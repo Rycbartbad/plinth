@@ -8,7 +8,7 @@
 // sent, and the line above the composer says so for a cloud service. js/attachments.js holds
 // the rules (what a file is, how big it may be, what the chip says); this screen reads the file, keeps one copy in the message
 // and asks the backend whether the running model can see (the same facts the library card shows).
-import { $, esc, ico, bad, toast, errorBlock, errParts, redrawKeepFocus, copyText, markCopied, infoDialog } from '../util.js';
+import { $, esc, ico, bad, toast, toastPlace, errorBlock, errParts, redrawKeepFocus, copyText, markCopied, infoDialog } from '../util.js';
 import { S, running } from '../store.js';
 import { api } from '../api.js';
 import { t, th, ta, lz, raw, getLang } from '../i18n.js';
@@ -23,11 +23,15 @@ import * as chats from './chat/chats.js';
 import * as side from './chat/side.js';
 import * as targets from './chat/targets.js';
 import * as picker from './chat/picker.js';
+import * as options from './chat/options.js';
+import * as assistants from './chat/assistants.js';
+import * as library from './chat/library.js';
+import * as snippets from './chat/snippets.js';
+import { fillCovers } from './chat/covers.js';
 
 const el = () => $('[data-view=chat]');
 const SUGGEST = [lz('common.introduce_yourself_in_three_sentences'), lz('chat.help_me_translate_the_weather'), lz('chat.write_a_python_function_that')];
 /** The chat settings as saved: no number means no limit from Plinth, and thinking is on unless switched off. */
-const chatSet = () => S.settings?.chat || {};
 /** What the chip and the message render with (attachments.js imports nothing). */
 const h = { t, ico, esc, size: sizeLabel };
 /** What the file picker offers: the same extensions js/attachments.js accepts. */
@@ -326,7 +330,9 @@ const shownTarget = () => JSON.stringify(targets.targetOf(S.chat));
  *  anything was typed for nothing, with what to do instead. */
 function hindrance(c) {
   if (!c.temporary && !chats.canSave()) return 'store';
+  if (c.cid == null && assistants.lib.state === 'unknown') return 'assistants-unknown'; // what it begins with is on its way
   if (c.want) return 'starting';
+  if (c.settingsError) return 'options';
   const target = targets.targetOf(c);
   if (target && fits(target)) return null;
   if (c.launchError) return 'not-started';
@@ -343,7 +349,7 @@ const short = (model) => String(model || '').split('/').at(-1);
 function hindranceHtml(c) {
   // a start that failed is told also when the conversation can go on with what it had
   const why = hindrance(c) || (c.launchError ? 'not-started' : null), target = targets.targetOf(c), { service } = targets;
-  if (!why || why === 'service-unknown') return '';
+  if (!why || why === 'service-unknown' || why === 'assistants-unknown' || (why === 'options' && options.showing(c))) return '';
   const button = (action, label, data = '') => `<button type="button" class="btn btn-outline sm" data-action="${action}" ${data}>${label}</button>`;
   const box = (text, ...buttons) => `<div class="notice" id="chat-why">${ico('info')}<div class="grow"><span>${text}</span>${buttons.some(Boolean) ? `<div class="chips">${buttons.join('')}</div>` : ''}</div></div>`;
   const use = running() ? button('chat-pick-running', th('chats.use_running', { model: S.instance.name })) : '';
@@ -352,6 +358,7 @@ function hindranceHtml(c) {
   const add = service.state === 'none' ? button('chat-service-edit', t('chats.add_service')) : '';
   switch (why) {
     case 'store': return box(t('chats.cannot_save'), button('chats-new-temporary', t('chats.new_temporary')));
+    case 'options': return box(`${t('chats.options_unsaved')} ${esc(errParts(c.settingsError).what)}`, button('chat-options-retry', t('chats.try_again')), button('chat-options-drop', t('chats.options_drop')), button('chat-options', t('chats.open_options')));
     case 'starting': {
       const progress = picker.startProgress(), { now, next } = targets.launch;
       if (now && c.want && next?.key === c.want.key) return box(th('chats.waits_for_start', { model: c.want.name, first: now.name }), other);
@@ -398,6 +405,8 @@ function cloudHtml(c, edit = null) {
   return `<details class="chat-cloud"><summary>${line}${ico('chevron-down', true)}</summary><ul>${files.map((f) => `<li>${esc(f.name)}</li>`).join('')}</ul></details>`;
 }
 
+/** An engine or a service that refuses a request may not like one of the options. */
+const refusal = (e) => (['chat_engine_refused', 'chat_service_refused'].includes(e.code) ? { ...e, next: [...(e.next || []), { key: 'chats.open_options', action: 'chat-options' }] } : e);
 /** What stands between the conversation and the composer: why nothing can be sent, what went wrong, what is not saved yet. */
 function notesHtml(c) {
   const why = hindranceHtml(c);
@@ -408,7 +417,7 @@ function notesHtml(c) {
     : '';
   const failed = c.loadError?.stale ? { what: t('chats.stale'), why: t('chats.stale_note') } : c.loadError;
   const loading = failed ? `${errorBlock({ ...failed, noReport: true })}<div class="chips"><button type="button" class="btn btn-outline sm" data-action="chats-reload">${t('chats.try_again')}</button></div>` : '';
-  return `${loading}${unsaved}${c.compactError ? errorBlock({ ...c.compactError, next: [] }) : ''}${c.error && !same ? errorBlock(c.error, ERROR_ACTIONS) : ''}${why}`;
+  return `${loading}${unsaved}${c.compactError ? errorBlock({ ...c.compactError, next: [] }) : ''}${c.error && !same ? errorBlock(refusal(c.error), ERROR_ACTIONS) : ''}${why}`;
 }
 
 /** The composer's buttons: one to send, or one to stop what is being written. */
@@ -417,6 +426,10 @@ function sendHtml(c) {
   const locked = attachBlocked(c);
   return `<button class="btn btn-primary" id="chat-send" data-action="chat-send" ${sendable(c) && !locked ? '' : 'aria-disabled="true"'} ${locked ? 'disabled' : ''}>${ico('send', true)}${t('common.send')}</button>`;
 }
+/** What the empty field says; in a narrow window there is no room for the keys. */
+const narrow = typeof matchMedia === 'function' ? matchMedia('(max-width: 520px)') : null;
+const hint = () => t(narrow?.matches ? 'chats.type_here' : 'chat.type_here_enter_sends_shift');
+narrow?.addEventListener?.('change', () => { const field = $('#chat-in'); if (field) field.placeholder = hint(); });
 /** The composer's own row: the attach button, the preview chips, the refusal in words, and the field. It stays on the page while
  *  replies come and go, so what is typed, and how far an input method has got with it, is never in the way of a redraw. */
 function composerHtml(c) {
@@ -424,7 +437,8 @@ function composerHtml(c) {
     <div class="composer">
       <input type="file" id="chat-file" hidden multiple accept="${esc(ACCEPT)}">
       <button type="button" class="icon-btn" data-action="chat-attach" aria-label="${ta('chat.attach_a_file')}" title="${ta('chat.attach_a_file')}">${ico('attach')}</button>
-      <textarea class="input" id="chat-in" rows="2" placeholder="${ta('chat.type_here_enter_sends_shift')}" aria-label="${ta('common.type_a_message')}">${esc(c.draft ?? '')}</textarea>
+      <span class="chat-part" id="chat-part-snippets">${snippets.buttonHtml()}</span>
+      <textarea class="input" id="chat-in" rows="2" placeholder="${esc(hint())}" aria-label="${ta('common.type_a_message')}">${esc(c.draft ?? '')}</textarea>
       <span class="chat-part" id="chat-part-send">${sendHtml(c)}</span>
     </div>
     <div class="chat-space" id="chat-space">${spaceHtml(c)}</div>`;
@@ -443,12 +457,20 @@ function canCompact(c) {
   const list = carried(c), question = list.findLastIndex((m) => m.role === 'user');
   return c.cid != null && question >= 2 && list.at(-1).status === 'done' && !!list.at(-1).content.trim();
 }
+/** The line between the system prompt and the notes, as the backend sends it (own.rs, `NOTES`). */
+const NOTES = 'Summary of the earlier part of this conversation:';
+/** The same with the system prompt, which goes in front of the notes in one message. The engine counts all of it, so all of it is here. */
+function withPrompt(c, list) {
+  if (!options.promptOf(c)) return list;
+  const { system_prompt: prompt } = chats.settingsOf(c), [first, ...rest] = list;
+  return first?.role === 'system' ? [{ ...first, content: `${prompt}\n\n${NOTES}\n${first.content}` }, ...rest] : [{ role: 'system', content: prompt }, ...list];
+}
 function spaceHtml(c) {
   if (!c.messages?.length) return '';
   const parts = [];
   let full = false;
   if (fits(targets.targetOf(c)) && targets.targetOf(c).kind === 'local') {
-    const info = context(carried(c), S.instance.ctx, c.draft ?? '');
+    const info = context(withPrompt(c, carried(c)), S.instance.ctx, c.draft ?? '');
     const n = (v) => raw(v ?? '—');
     parts.push(`<span>${th('chat.space_line', { used: n((info.estimated ? '≈' : '') + (info.used ?? '—')), max: n(info.max), left: n(info.left) })}</span>`);
     full = info.warn || info.used * 2 >= info.max;
@@ -467,25 +489,13 @@ function spaceHtml(c) {
 
 /* ---------- the page ---------- */
 
-/** The settings of every chat, behind a button of the conversation's head. What only a model on this PC has is left out for a cloud
- *  service. */
-function optionsHtml(c) {
-  const i = S.instance, limit = `<label class="chat-limit"><span>${t('chat.longest_answer')}</span><input class="input mono" id="chat-max" type="number" min="1" max="1048576" data-chat="max_tokens" value="${chatSet().max_tokens ?? ''}" placeholder="${ta('chat.no_limit')}"></label>`;
-  if (targets.targetOf(c)?.kind === 'service') return `${limit}<p class="t-meta">${t('chats.no_limit_service')}</p>`;
-  return `<label class="switch"><input type="checkbox" id="chat-thinking" data-chat="thinking" ${chatSet().thinking !== false ? 'checked' : ''}><span class="track"></span><span>${t('chat.thinking')}</span></label>
-    <p class="t-meta">${t('chat.thinking_hint')}</p>
-    ${limit}
-    <p class="t-meta">${t('chat.no_limit_means_the_engine')}</p>
-    ${running() && i.ctx > 0 ? `<p class="t-item">${th('hub.context', { context: i.ctx })}</p>` : ''}
-    <div class="chips"><button class="btn btn-ghost sm" data-action="goto" data-to="monitor">${t('common.monitor')}</button></div>`;
-}
 function headHtml(c) {
   const name = c.cid == null ? (c.temporary ? t('chats.new_temporary') : t('chats.new')) : side.nameOf(c.meta);
   const title = side.renaming?.where === 'top' && side.renaming.cid === c.cid ? side.renameHtml() : `<h1 class="t-card" id="h-chat" tabindex="-1" title="${esc(name)}">${esc(name)}</h1>`;
   const menu = c.cid == null ? '' : `<button type="button" class="icon-btn" id="chat-title-menu" data-action="chats-menu" data-where="top" data-id="${c.cid}" aria-haspopup="menu" aria-label="${ta('chats.more_for', { name })}">${ico('more', true)}</button>`;
   return `<button type="button" class="icon-btn" id="chat-drawer" data-action="chats-drawer" aria-expanded="${side.drawerOpen()}" aria-controls="chat-side" aria-label="${ta('chats.open_list')}">${ico('sidebar', true)}</button>
     <div class="chat-title">${title}${menu}</div>
-    ${c.temporary ? `<span class="badge plain mist">${t('chats.temporary')}</span>` : ''}${modelHtml(c)}`;
+    ${c.temporary ? `<span class="badge plain mist">${t('chats.temporary')}</span>` : ''}${library.titleHtml(c)}${options.promptOf(c) ? `<button type="button" class="badge plain chat-prompted" data-action="chat-options" title="${ta('chats.has_prompt')}">${ico('edit', true)}<span>${t('chats.has_prompt')}</span></button>` : ''}${modelHtml(c)}`;
 }
 /** The name of what answers this conversation, and the way to another one. */
 function modelHtml(c) {
@@ -498,8 +508,8 @@ const temporaryHtml = (c) => (c.temporary ? `<p class="chat-temporary">${ico('cl
 
 const emptyHtml = (c) => (c.loaded === false
   ? `<div class="chat-empty"><p class="t-meta" role="status">${c.loadError ? '' : t('chats.loading_one')}</p></div>`
-  : `<div class="chat-empty"><p class="t-item">${t('chat.say_something')}</p><p class="t-meta">${t('chat.type_here_enter_sends_shift')}</p>
-      <div class="chips">${SUGGEST.map((s, j) => `<button class="btn btn-pebble sm" id="chat-example-${j}" data-action="chat-suggest" data-text="${esc(s)}" ${sendable(c) && !attachBlocked(c) ? '' : 'disabled'}>${t('chat.example_' + j)}</button>`).join('')}</div></div>`);
+  : `<div class="chat-empty">${library.rowHtml(c)}${library.introHtml(c) || `<p class="t-item">${t('chat.say_something')}</p>
+      <div class="chips">${SUGGEST.map((s, j) => `<button class="btn btn-pebble sm" id="chat-example-${j}" data-action="chat-suggest" data-text="${esc(s)}" ${sendable(c) && !attachBlocked(c) ? '' : 'disabled'}>${t('chat.example_' + j)}</button>`).join('')}</div>`}</div>`);
 
 /** The parts that are drawn again as a whole, when they are not what they were. The conversation, the composer's field and the
  *  search field are not among them: those are patched, or left alone. */
@@ -509,8 +519,8 @@ const parts = (c) => ({
   'chat-part-notes': notesHtml(c),
   'chat-part-cloud': cloudHtml(c),
   'chat-part-send': sendHtml(c),
+  'chat-part-snippets': snippets.buttonHtml(),
   'chat-space': spaceHtml(c),
-  'chat-options': optionsHtml(c),
 });
 
 let drawnLanguage = null;
@@ -519,6 +529,7 @@ export function render() {
   if (running()) ensureCaps(); else { capsFor = null; caps = null; }
   void chats.begin();
   targets.ensureService();
+  void assistants.ensure();
   if (canPatch() && $('#chat-list', el()) && drawnLanguage === t('common.copy')) return draw();
   drawnLanguage = t('common.copy');
   const at = parts(c), part = (name) => `<div class="chat-part" id="chat-part-${name}">${at[`chat-part-${name}`]}</div>`;
@@ -530,7 +541,7 @@ export function render() {
       <section class="card chat-card" id="chat-card" aria-label="${ta('common.chat')}">
         <p class="attach-drop" aria-hidden="true">${ico('attach', true)}<span>${t('chat.drop_to_attach')}</span></p>
         <header class="chat-head">${part('head')}
-          <details class="chat-more" id="chat-settings"><summary class="btn btn-ghost sm">${ico('tuning', true)}<span>${t('chats.options')}</span></summary><div class="chat-options" id="chat-options">${at['chat-options']}</div></details>
+          <button type="button" class="btn btn-ghost sm chat-more" id="chat-settings" data-action="chat-options" aria-haspopup="dialog" title="${ta('chats.options')}">${ico('tuning', true)}<span>${t('chats.options')}</span></button>
         </header>
         ${part('temporary')}
         <div class="chat-list" id="chat-list" role="log" aria-live="polite" aria-label="${ta('chat.conversation')}">${canPatch() ? '' : threadHtml(c)}</div>
@@ -542,6 +553,9 @@ export function render() {
     </div>
     <div class="chat-menu" id="chat-menu" popover role="menu"></div>
     <div class="chat-menu chat-models" id="chat-models" popover role="dialog" tabindex="-1" aria-label="${ta('chats.choose_model')}"></div>
+    <div class="chat-menu chat-options" id="chat-options" popover role="dialog" tabindex="-1" aria-label="${ta('chats.options')}"></div>
+    <div class="chat-menu chat-assistants" id="chat-assistants" popover role="dialog" tabindex="-1" aria-label="${ta('chats.assistants')}"></div>
+    <div class="chat-menu chat-snippets" id="chat-snippets" popover></div>
     <p class="sr" role="status" id="chat-said"></p>`;
   });
   const l = $('#chat-list');
@@ -550,6 +564,7 @@ export function render() {
   for (const m of c.messages) delete m._new;
 }
 side.menuMore((cid) => (chats.isOpen(cid) && sendable(S.chat) && canCompact(S.chat) ? [['chat-compact', 'dedup', t('chat.compact')]] : []));
+toastPlace.above = () => $('#chat-list');
 side.onRedraw(() => { if (el() && !el().hidden) render(); });
 
 /** Brings the page up to date without building it again. */
@@ -563,7 +578,10 @@ function draw() {
   const l = $('#chat-list');
   drawFiles(c);
   picker.drawPicker();
+  options.drawOptions();
+  library.drawAssistants();
   drawList(l);
+  fillCovers(el());
   // every message was on screen at that point: only a message pushed later rises in
   for (const m of c.messages) delete m._new;
 }
@@ -712,7 +730,6 @@ document.addEventListener('scroll', (e) => {
   if (l.scrollTop < 240 && S.chat.from && shownView === S.chat) showEarlier();
 }, true);
 // the options of the head close like a menu: on a click elsewhere, or with Escape
-document.addEventListener('click', (e) => { const d = $('#chat-settings'); if (d?.open && !d.contains(e.target)) d.open = false; });
 
 // Tokens can arrive faster than the screen refreshes. The reply is drawn at most once per frame, and when drawing itself
 // takes long (one enormous code block) at most a quarter of the time goes into it, so typing and scrolling stay smooth.
@@ -985,6 +1002,9 @@ export const actions = {
   'chats-new'() { side.closeDrawer(); clearChat(); $('#chat-in')?.focus(); },
   'chats-new-temporary'() { side.closeDrawer(); startNew(true); },
   ...picker.actions,
+  ...options.actions,
+  ...library.actions,
+  ...snippets.actions,
   'chat-service-edit'(b) {
     picker.closePicker();
     targets.addFor(S.chat, document.getElementById('dlg-byok'));
@@ -1055,13 +1075,13 @@ export const actions = {
     if (!text.trim() && !files.length) return bad(box);
     // the button says no with a shake; the reason stands above the composer
     if (!sendable(c)) { bad(b); return; }
-    const target = targets.pickOf(c); // the one that is shown; an empty composer would follow the usual one again
+    const target = targets.pickOf(c), settings = chats.settingsOf(c); // what is shown; an empty composer would follow the usual again
     Object.assign(c, { draft: '', attachments: [], attachError: null });
     if (box) box.value = '';
     refreshAttachments(c);
     c.launchError = null;
     // everything was checked with the words still there; from here only chats.js decides, and it gives them back
-    const request = chats.send(c, text, files, true, target);
+    const request = chats.send(c, text, files, true, target, settings);
     toEnd();
     $('#chat-in')?.focus();
     await request;
@@ -1121,30 +1141,22 @@ export const actions = {
 
 export function onChange(e) {
   const box = e.target;
-  if (!el()?.contains(box)) return;
+  if (library.onChange(e) || !el()?.contains(box)) return;
   if (box.id === 'chat-file') {
     addFiles([...(box.files || [])], pickFor && inView(pickFor) ? pickFor : S.chat);
     pickFor = null;
     box.value = ''; // the same file can be chosen again after a removal
     return;
   }
-  if (!box.dataset?.chat) return;
-  const cur = chatSet();
-  const key = box.dataset.chat;
-  if (key === 'thinking') {
-    save({ ...cur, thinking: box.checked });
-    return;
-  }
-  const v = box.value.trim();
-  const n = Number(v);
-  if (v && !(Number.isInteger(n) && n >= 1 && n <= 1048576)) return bad(box, t('chat.the_longest_answer_must_be'));
-  save({ ...cur, max_tokens: v ? n : null });
+  options.onChange(e);
 }
 
 /** Keeps what was typed with its conversation. */
 export function onInput(e) {
   side.onInput(e);
   picker.onInput(e);
+  library.onInput(e);
+  snippets.onInput(e);
   if (e.target?.id === 'chat-edit' && S.chat.editing) S.chat.editing.draft = e.target.value;
   if (e.target?.id === 'chat-in') {
     const before = shownTarget();
@@ -1154,18 +1166,8 @@ export function onInput(e) {
   }
 }
 
-async function save(chat) {
-  try {
-    S.settings = await api.setSettings({ chat });
-    toast(t('settings.settings_saved'));
-  } catch (err) {
-    toast(err.message, 'error');
-    S.settings = await api.settings().catch(() => S.settings);
-    render();
-  }
-}
-
 export function onKey(e) {
+  if (snippets.onKey(e)) return;
   side.onKey(e);
   picker.onKey(e);
   if (e.target.id === 'chat-edit' && !composing(e)) {
