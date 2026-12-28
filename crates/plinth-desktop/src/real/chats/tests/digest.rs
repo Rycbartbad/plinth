@@ -186,7 +186,7 @@ fn a_single_long_line_is_read_quickly() {
     let mut parts = 0usize;
     while let Some(piece) = reading.next(most) {
         parts += 1;
-        read.push_str(&piece);
+        read.push_str(&piece.text);
     }
     let took = started.elapsed();
     println!("one 4 MiB line: {parts} parts in {took:?}");
@@ -210,4 +210,186 @@ async fn several_documents_are_read_with_their_file_names() {
     assert!(text.contains("[File: after.xlsx.txt (17 bytes)]\nthe total was 20\n"), "{text}");
     conn.notes("before 10, after 20").await;
     assert_eq!(rig.done(&t["request"]).await["status"], "done");
+}
+
+/// A label takes room in the part it is in, and every part still names the file its text comes from, even one that starts
+/// in the middle of a file.
+#[test]
+fn a_file_label_is_counted_in_the_limit_of_a_part() {
+    let size = super::super::compact::size;
+    let text = |mark: &str| (0..400).map(|n| format!("{mark} line {n}\n")).collect::<String>();
+    let (alpha_text, beta_text) = (text("alpha"), text("beta"));
+    let labels = [format!("[File: a.txt ({} bytes)]", alpha_text.len()), format!("[File: b.txt ({} bytes)]", beta_text.len())];
+    let docs = vec![("a.txt".into(), "text".into(), alpha_text), ("b.txt".into(), "text".into(), beta_text)];
+    let mut notes = super::super::compact::Notes::of_documents(docs, "compare", &[], Some(2048), 1.0).unwrap();
+    let most = notes.most();
+    let mut reading = notes.begin_pass().unwrap();
+    let (mut alpha, mut beta, mut current) = (0, 0, None);
+    while let Some(piece) = reading.next(most) {
+        assert!(size(&piece.text) <= most, "a part is {} > {most}", size(&piece.text));
+        for line in piece.text.lines() {
+            if line == labels[0] {
+                current = Some(0);
+                assert_eq!(piece.file, 0, "{}", piece.text);
+            } else if line == labels[1] {
+                current = Some(1);
+            } else if line.starts_with("alpha ") {
+                alpha += 1;
+                assert_eq!(current, Some(0), "{}", piece.text);
+            } else if line.starts_with("beta ") {
+                beta += 1;
+                assert_eq!(current, Some(1), "{}", piece.text);
+            }
+        }
+        current = None;
+    }
+    assert_eq!((alpha, beta), (400, 400));
+}
+
+/// Two files whose names share the same long beginning and only differ at the end: after halving to 192, every part is
+/// within the limit, starts with its own file's shortened label (number, end of the name, extension), and keeps the content.
+#[test]
+fn long_file_names_keep_their_own_short_labels_when_a_part_is_halved() {
+    let prefix = "x".repeat(200);
+    let first = format!("{prefix}_before.xlsx.txt");
+    let second = format!("{prefix}_after.xlsx.txt");
+    let alpha = "alpha line\n".repeat(200);
+    let beta = "beta line\n".repeat(200);
+    let docs = vec![(first.clone(), "sheet".into(), alpha.clone()), (second.clone(), "sheet".into(), beta.clone())];
+    let mut notes = super::super::compact::Notes::of_documents(docs, "compare", &[], Some(2048), 1.0).unwrap();
+    // Halving leaves 192 characters for a part, less than either full label.
+    notes.halve(384);
+    let most = notes.most();
+    assert!(most <= 192, "{most}");
+    let mut reading = notes.begin_pass().unwrap();
+    let mut seen = [0usize, 0usize];
+    let mut current: Option<usize> = None;
+    let mut pieces = 0;
+    let mut content = [0usize, 0usize];
+    while let Some(piece) = reading.next(most) {
+        pieces += 1;
+        assert!(super::super::compact::size(&piece.text) <= most, "a part is {} > {most}", super::super::compact::size(&piece.text));
+        let first_line = piece.text.lines().next().unwrap();
+        let own = if first_line.starts_with("[File: #1 \u{2026}") && first_line.contains("_before.xlsx.txt") {
+            0
+        } else if first_line.starts_with("[File: #2 \u{2026}") && first_line.contains("_after.xlsx.txt") {
+            1
+        } else {
+            panic!("{}", piece.text)
+        };
+        assert_eq!(piece.file, own, "{}", piece.text);
+        seen[own] += 1;
+        for line in piece.text.lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            if line.starts_with("[File: #") {
+                current = if line.starts_with("[File: #1 ") { Some(0) } else { Some(1) };
+            } else {
+                let file = current.unwrap_or_else(|| panic!("content before a label: {}", piece.text));
+                let expected = if line.starts_with("alpha ") { 0 } else { 1 };
+                assert_eq!(file, expected, "{}", piece.text);
+                content[file] += 1;
+            }
+        }
+        current = None;
+        // The progress event names the full file and its unit, and the range of this file's own sheets.
+        let doc = reading.doc(piece.file).unwrap();
+        assert_eq!(doc.name.as_str(), if own == 0 { first.as_str() } else { second.as_str() });
+        assert_eq!(doc.unit, "sheet");
+        assert!(piece.from >= 1 && piece.to >= piece.from, "{}", piece.text);
+    }
+    assert!(pieces > 4, "{pieces}");
+    assert!(seen[0] >= 2 && seen[1] >= 2, "{seen:?}");
+    assert_eq!(content, [200, 200], "every line once: {content:?}");
+    // A part read again in halves comes back with its own labels.
+    let mut reading = notes.begin_pass().unwrap();
+    let piece = reading.next(most).unwrap();
+    let text = piece.text.clone();
+    reading.again(piece);
+    let again = reading.next(most).unwrap();
+    assert!(again.text.starts_with("[File: #1 \u{2026}"), "{}", again.text);
+    assert_eq!(again.text, text, "the same part is read again");
+}
+
+/// Two long documents with the same headings are read side by side. Each request names the file its content comes from,
+/// including a request that crosses from one file to the next, and a request that is read again in halves.
+#[tokio::test]
+async fn long_documents_with_the_same_headings_keep_their_file_names_in_every_part_and_when_halved() {
+    let (mut rig, server) = (rig(), Server::new().await);
+    rig.use_service(format!("http://{}", server.addr));
+    let (id, version) = rig.create(pick(None)).await;
+    let report = |mark: &str| {
+        let mut pages = Vec::new();
+        for page in 1..=2 {
+            let lines: String = (1..=160).map(|n| format!("Quarterly report\n{mark} page {page} line {n} says the total was {}\n", if mark == "alpha" { 10 } else { 20 })).collect();
+            pages.push(lines);
+        }
+        pages.join("\u{c}")
+    };
+    let (alpha, beta) = (report("alpha"), report("beta"));
+    let file = |name: &str, text: &str| TurnFile::New { name: name.into(), mime: WHOLE.into(), bytes: text.into() };
+    let files = vec![file("alpha.pdf.txt", &alpha), file("beta.pdf.txt", &beta)];
+    let t = rig.start(id, None, version, Op::Send { content: "compare the reports".into(), files }).await.unwrap();
+    let label = |name: &str, text: &str| format!("[File: {name} ({} bytes)]", text.len());
+    let (alpha_label, beta_label) = (label("alpha.pdf.txt", &alpha), label("beta.pdf.txt", &beta));
+    let mut reading = Vec::new();
+    let mut events = Vec::new();
+    let mut n = 0;
+    loop {
+        let mut conn = server.next().await;
+        let contents = conn.contents();
+        let text = contents.last().unwrap().1.clone();
+        if text.starts_with("compare the reports") {
+            conn.notes("alpha 10, beta 20").await;
+            break;
+        }
+        n += 1;
+        let event = rig.event().await.1;
+        events.push(event);
+        reading.push(text);
+        if n == 1 {
+            // The first part is too much for the service: it is read again in halves.
+            conn.begin().await;
+            conn.say(json!({ "content": "too long" })).await;
+            conn.end("length").await;
+        } else {
+            conn.notes(&format!("notes {n}")).await;
+        }
+    }
+    assert!(n > 2, "the documents took {n} reading requests");
+    assert_eq!(rig.done(&t["request"]).await["status"], "done");
+    let first = &reading[0];
+    assert!(first.contains(&alpha_label) && first.contains(&beta_label), "the first request crosses files: {first}");
+    let sizes: Vec<usize> = reading.iter().map(String::len).collect();
+    assert!(sizes[1] <= sizes[0] / 2, "the first part was read again in halves: {sizes:?}");
+    assert!(sizes[2..].iter().all(|size| *size <= sizes[0] / 2), "no later part is larger: {sizes:?}");
+    let mut seen = std::collections::HashMap::new();
+    for (i, text) in reading.iter().enumerate() {
+        let mut current: Option<&str> = None;
+        for line in text.lines() {
+            if line == alpha_label {
+                current = Some("alpha.pdf.txt");
+                *seen.entry("alpha.pdf.txt").or_insert(0usize) += 1;
+            } else if line == beta_label {
+                current = Some("beta.pdf.txt");
+                *seen.entry("beta.pdf.txt").or_insert(0usize) += 1;
+            } else if line.trim().is_empty() {
+                continue;
+            } else {
+                let file = current.unwrap_or_else(|| panic!("request {i} has content before a file name: {text}"));
+                if line.starts_with("Quarterly report") {
+                    continue;
+                }
+                let expected = if line.starts_with("alpha ") { "alpha.pdf.txt" } else { "beta.pdf.txt" };
+                assert_eq!(file, expected, "request {i} has the wrong file name: {text}");
+            }
+        }
+        let event = &events[i]["reading"];
+        assert_eq!(event["file"], json!(if text.starts_with(&alpha_label) { "alpha.pdf.txt" } else { "beta.pdf.txt" }));
+        assert_eq!(event["unit"], json!("page"));
+        assert!(event["from"].as_u64().unwrap() >= 1 && event["to"].as_u64().unwrap() <= 2, "{event}");
+    }
+    assert!(seen.get("alpha.pdf.txt").is_some_and(|n| *n >= 2), "{seen:?}");
+    assert!(seen.get("beta.pdf.txt").is_some_and(|n| *n >= 2), "{seen:?}");
 }
