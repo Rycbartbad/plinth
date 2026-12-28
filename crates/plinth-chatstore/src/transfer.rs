@@ -1,7 +1,7 @@
 //! Export and import. The JSON holds the whole tree and the attachments; Markdown is the current branch to read. Whatever an
 //! import says is checked before a row is written: it may come from anywhere.
 
-use crate::error::{Error, Result};
+use crate::error::{Error, ImportFault, Result};
 use crate::files::{is_hash, sha256};
 use crate::model::*;
 use crate::store::{insert_conversation, ChatStore};
@@ -141,21 +141,14 @@ impl ChatStore {
 
     pub(crate) fn import_within(&self, json: &[u8], limit: usize, file_limit: usize) -> Result<Conversation> {
         within(json.len() as u64, limit)?;
-        // the reason serde gives can quote the text, so it is dropped
-        let import: Export = serde_json::from_slice(json).map_err(|_| Error::Invalid("the import is not a Plinth chat export"))?;
-        if import.format != FORMAT || import.version != FORMAT_VERSION {
-            return Err(Error::Invalid("the import has another format or a newer version"));
-        }
-        let order = parents_first(&import.messages)?;
-        check_pointers(&import)?;
-        let files = check_files(&import, file_limit)?;
-        let title = title_label(&import.title)?;
-        let (target, settings) = (target_json(import.target)?, settings_json(&import.settings)?);
-        for s in &import.summaries {
-            text(&s.content)?;
-            s.model.as_deref().map(label).transpose()?;
-        }
-        let mut messages = import.messages.into_iter().map(|m| m.checked().map(Some)).collect::<Result<Vec<Option<Message>>>>()?;
+        let import = read_export(json)?;
+        // it says that it is one of ours, so what does not hold was changed since
+        let damaged = |e| match e {
+            Error::Invalid(what) => Error::Import(ImportFault::Damaged, what),
+            Error::SecretField => Error::Import(ImportFault::Damaged, "the import has a field that may hold a secret"),
+            e => e,
+        };
+        let Checked { order, files, title, target, settings, mut messages, summaries, created_at, selected_root, current_leaf } = check(import, file_limit).map_err(damaged)?;
 
         // Every check is behind us, so a refused import has written no attachment. If the disk fills up from here on, the
         // attachments that nothing uses go with the next purge or start.
@@ -163,7 +156,7 @@ impl ChatStore {
             for bytes in files.values() {
                 store.put(bytes)?;
             }
-            let id = insert_conversation(tx, &title, time(import.created_at), None, target, settings)?;
+            let id = insert_conversation(tx, &title, time(created_at), None, target, settings)?;
             let mut new_id: HashMap<MessageId, MessageId> = HashMap::new();
             let mut choices = Vec::new();
             for i in order {
@@ -176,16 +169,87 @@ impl ChatStore {
             for (parent, child) in choices {
                 select(tx, id, Some(parent), Some(new_id[&child]))?;
             }
-            select(tx, id, None, import.selected_root.map(|m| new_id[&m]))?;
-            for s in &import.summaries {
+            select(tx, id, None, selected_root.map(|m| new_id[&m]))?;
+            for s in &summaries {
                 insert_summary(tx, id, new_id[&s.covers_to], &s.content, s.model.as_deref(), time(s.created_at))?;
             }
             // the place it was at, or the newest message when it names none
-            let at = import.current_leaf.map(|m| new_id[&m]).or_else(|| new_id.values().max().copied());
+            let at = current_leaf.map(|m| new_id[&m]).or_else(|| new_id.values().max().copied());
             set_leaf(tx, id, at.map(|m| descend(tx, m)).transpose()?)?;
             live_conversation(tx, id)
         })
     }
+}
+
+/// The export, or which kind of file this is instead. The reason serde gives can quote the text, so it is dropped.
+fn read_export(json: &[u8]) -> Result<Export> {
+    const VERSION: Error = Error::Import(ImportFault::Version, "the import has another format or a newer version");
+    /// Only these two are read, whatever they are; the rest may be anything.
+    #[derive(Deserialize)]
+    struct Head {
+        #[serde(default)]
+        format: Value,
+        #[serde(default)]
+        version: Value,
+    }
+    if let Ok(import) = serde_json::from_slice::<Export>(json) {
+        return if import.format == FORMAT && import.version == FORMAT_VERSION { Ok(import) } else { Err(VERSION) };
+    }
+    let damaged = |what| Err(Error::Import(ImportFault::Damaged, what));
+    match serde_json::from_slice::<Head>(json) {
+        // a version is a whole number; without one there is no telling what the file was
+        Ok(head) if head.format == FORMAT && head.version.as_u64().is_some_and(|v| v != u64::from(FORMAT_VERSION)) => Err(VERSION),
+        Ok(head) if head.format == FORMAT => damaged("the import was changed"),
+        Err(_) if begins_like_ours(json) => damaged("the import was cut off or changed"),
+        _ => Err(Error::Import(ImportFault::NotPlinth, "the import is not a Plinth chat export")),
+    }
+}
+
+/// An export begins with its format, which is all there is to tell one that was cut off. Cut before that is written out, it could be
+/// anything and does not count as one of ours.
+fn begins_like_ours(json: &[u8]) -> bool {
+    let mut rest = json;
+    ["{", "\"format\"", ":", &format!("\"{FORMAT}\"")].iter().all(|token| {
+        rest.trim_ascii_start().strip_prefix(token.as_bytes()).map(|after| rest = after).is_some()
+    })
+}
+
+/// An export after every check: nothing in it can be refused any more.
+struct Checked {
+    order: Vec<usize>,
+    files: HashMap<String, Vec<u8>>,
+    title: String,
+    target: Option<String>,
+    settings: String,
+    messages: Vec<Option<Message>>,
+    summaries: Vec<ExportSummary>,
+    created_at: i64,
+    selected_root: Option<MessageId>,
+    current_leaf: Option<MessageId>,
+}
+
+fn check(import: Export, file_limit: usize) -> Result<Checked> {
+    let order = parents_first(&import.messages)?;
+    check_pointers(&import)?;
+    let files = check_files(&import, file_limit)?;
+    let title = title_label(&import.title)?;
+    let (target, settings) = (target_json(import.target)?, settings_json(&import.settings)?);
+    for s in &import.summaries {
+        text(&s.content)?;
+        s.model.as_deref().map(label).transpose()?;
+    }
+    Ok(Checked {
+        order,
+        files,
+        title,
+        target,
+        settings,
+        messages: import.messages.into_iter().map(|m| m.checked().map(Some)).collect::<Result<_>>()?,
+        summaries: import.summaries,
+        created_at: import.created_at,
+        selected_root: import.selected_root,
+        current_leaf: import.current_leaf,
+    })
 }
 
 impl From<Message> for ExportMessage {
