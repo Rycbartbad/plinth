@@ -14,7 +14,7 @@ import { api } from '../api.js';
 import { t, th, ta, lz, raw, getLang } from '../i18n.js';
 import { IMAGE_EXT, TEXT_EXT, kindOf, problemOf, removeAt, sizeLabel, chipHtml, messageHtml } from '../attachments.js';
 import { context, room } from '../chat-context.js';
-import { isKept } from '../documents.js';
+import { isKept, readInParts } from '../documents.js';
 import { composing } from '../compose.js';
 import { launchIssue } from '../launchcheck.js';
 import { actions as byokActions } from './byok.js';
@@ -146,7 +146,11 @@ export function draftText() { return S.chat.draft ?? ''; }
 function attachmentsHtml(m) {
   if (!m.attachments?.length) return '';
   // the whole text of a document is kept in front of the part that was sent; it is there to choose from again
-  const one = (a, i) => (isKept(a) ? '' : messageHtml({ ...a, name: docs.shownName(a.name) }, h) + (isKept(m.attachments[i - 1]) && m.attachments[i - 1].hash ? `<button type="button" class="btn btn-ghost sm" data-action="chat-doc-again" data-id="${m.id}" data-hash="${esc(m.attachments[i - 1].hash)}">${t('chats.doc_again')}</button>` : ''));
+  const one = (a, i) => {
+    const all = readInParts(a), kept = all ? a : m.attachments[i - 1], before = kept && isKept(kept) && (all || !readInParts(kept));
+    if (isKept(a) && !all) return '';
+    return messageHtml({ ...a, name: all ? `${docs.shownName(a.name)} · ${t('chats.doc_sum')}` : docs.shownName(a.name) }, h) + (before && kept.hash ? `<button type="button" class="btn btn-ghost sm" data-action="chat-doc-again" data-id="${m.id}" data-hash="${esc(kept.hash)}">${t('chats.doc_again')}</button>` : '');
+  };
   return `<div class="msg-attach">${m.attachments.map(one).join('')}</div>`;
 }
 
@@ -179,9 +183,10 @@ export function msgHtml(m, i, shell = false) {
   if (m.role === 'user') return `${open}<span class="who">${t('chat.you')}</span><p>${esc(m.content)}</p>${attachmentsHtml(m)}${refused}</div>`;
   const ended = m.cancelled ? t('chat.stopped') : m.interrupted ? `<span class="t-meta">${t('chats.cut_off')}</span>` : m.failed ? `<span class="t-meta">${t('chats.reply_failed')}</span>` : m.finish_reason === 'length' ? `<span class="t-meta">${t('chats.at_limit')}</span>`
     : m.status === 'done' && !live && !String(m.content || '').trim() ? `<span class="t-meta">${t('chats.no_words')}</span>` : '';
-  const tail = live && !m.content ? '<span class="caret"></span>' : ended;
+  const reading = live && m.reading && !m.content && !m.thinking ? docs.summingHtml(m, S.chat.messages[chats.questionOf(S.chat, i)]) : '';
+  const tail = reading ? '' : live && !m.content ? '<span class="caret"></span>' : ended;
   return `${open}<span class="who">${esc(m.model || S.instance.name || t('common.models'))}</span>${thinkHtml(m, i, shell)}`
-    + `<div class="md" data-keep>${shell ? '' : blocksOf(m).blocks.join('')}</div>${tail ? `<p class="msg-tail">${tail}</p>` : ''}${attachmentsHtml(m)}${refused}</div>`;
+    + `<div class="md" data-keep>${shell ? '' : blocksOf(m).blocks.join('')}</div>${reading}${tail ? `<p class="msg-tail">${tail}</p>` : ''}${attachmentsHtml(m)}${refused}</div>`;
 }
 
 /** A figure as it is shown: a measured one, an estimate with ≈, or a dash when nobody has it. */
@@ -195,9 +200,11 @@ function statsHtml(m) {
   const speed = figure(s.decode_tps, 2, 'token/s', s.tok_s), generated = figure(s.completion_tokens, 0, 'token', s.tokens);
   const all = [[t('chat.ttft'), figure(s.ttft_ms, 3, 'ms')], [t('chat.total'), figure(s.total_tokens, 0, 'token')], [t('chat.prefill'), figure(s.prefill_tps, 2, 'token/s')], [t('chat.decode'), speed], [t('chat.generated'), generated]];
   const writing = m.done === false;
-  if (!writing && all.every(([, v]) => v === '—')) return t('chat.unavailable');
+  // a document was read in parts first: that is no part of the figures of the reply
+  const read = s.reading_requests ? `<span>${t('chats.doc_read_took', { count: s.reading_requests, time: docs.duration(s.reading_ms) })}</span>` : '';
+  if (!writing && all.every(([, v]) => v === '—')) return `${t('chat.unavailable')}${read}`;
   const estimated = `${speed}${generated}`.includes('≈');
-  return `<span class="badge ${estimated ? 'mist' : 'sage'} plain">${writing ? t('common.generating') : estimated ? t('chat.approx') : t('studio.measured')}</span>${all.map(([k, v]) => `<span>${k} <strong>${v}</strong></span>`).join('')}`;
+  return `<span class="badge ${estimated ? 'mist' : 'sage'} plain">${writing ? t('common.generating') : estimated ? t('chat.approx') : t('studio.measured')}</span>${all.map(([k, v]) => `<span>${k} <strong>${v}</strong></span>`).join('')}${read}`;
 }
 
 /** The editor in place of a message of the person. Its field and its files are left alone by a redraw. */
@@ -283,7 +290,7 @@ function attachmentAreaHtml(c) {
   const st = attachSessions.get(c);
   const entries = st ? st.entries.slice() : [];
   const here = docs.drawnHere(c);
-  const rows = `${atts.map((a, i) => (here.has(i) || isKept(a) ? '' : chipHtml({ ...a, name: docs.shownName(a.name) }, i, h))).join('')}${entries.map(attachEntryHtml).join('')}`;
+  const rows = `${atts.map((a, i) => (here.has(i) || (isKept(a) && !readInParts(a)) ? '' : chipHtml({ ...a, name: docs.shownName(a.name) }, i, h))).join('')}${entries.map(attachEntryHtml).join('')}`;
   const list = rows ? `<ul class="attach-list" aria-label="${ta('chat.attachments')}">${rows}</ul>` : '';
   const reading = st && st.active > 0 // a PDF has its own bar, so then it is only for who does not see that
     ? `<p class="t-meta attach-reading${entries.every((e) => e.pages) ? ' sr' : ''}" role="status">${ico('clock', true)}<span>${esc(t('chat.attach_reading'))}</span></p>`
@@ -404,7 +411,7 @@ function hindranceHtml(c) {
  *  before the edited one, and the files of the edit. */
 function filesSent(c, edit) {
   const messages = edit ? c.messages.slice(0, Math.max(0, c.messages.findIndex((m) => m.id === edit.id))) : c.messages;
-  return [...carried({ ...c, messages }).filter((m) => !m.refused).flatMap((m) => m.attachments || []), ...((edit || c).attachments || [])].filter((a) => !isKept(a));
+  return [...carried({ ...c, messages }).filter((m) => !m.refused).flatMap((m) => m.attachments || []), ...((edit || c).attachments || [])].filter((a) => !isKept(a) || readInParts(a));
 }
 /** Always there while messages of the conversation go to the cloud service: who gets it, and what. When nothing can be sent there, the
  *  reason above names the host. */
@@ -459,6 +466,9 @@ function composerHtml(c) {
 
 /** What a request of this conversation would carry: the notes in place of what they stand for, then the rest. */
 function carried(c) {
+  return replaced(c).map((m, i, all) => (m.stats && all[i - 1]?.attachments?.some(readInParts) ? { ...m, beforeCompaction: true } : m)); // what was counted had a document in it
+}
+function replaced(c) {
   if (!c.summary) return c.messages;
   const from = c.messages.findIndex((m) => m.id === c.summary.covers_to) + 1;
   // the figures of a reply from before the notes count what the notes have replaced
@@ -485,12 +495,13 @@ docs.use({
     const messages = edit ? c.messages.slice(0, Math.max(0, c.messages.findIndex((m) => m.id === edit.id))) : c.messages || [];
     const known = room(withPrompt(c, carried({ ...c, messages })), S.instance.ctx, holder.draft ?? '');
     // the other files of the message: a picture takes nobody knows what, and is left out
-    return known && { ...known, free: Math.max(0, known.free - (holder.attachments || []).reduce((n, a) => n + (a.doc || a.kind === 'image' || isKept(a) ? 0 : Math.ceil((a.size * known.scale) / 3)), 0)) };
+    return known && { ...known, limit: S.instance.ctx, free: Math.max(0, known.free - (holder.attachments || []).reduce((n, a) => n + (a.doc || a.kind === 'image' || isKept(a) ? 0 : Math.ceil((a.size * known.scale) / 3)), 0)) };
   },
   host: () => { const target = targets.targetOf(S.chat); return target?.kind === 'service' ? target.host : null; },
   draft: (holder) => holder.draft ?? '',
   sees: seesPictures,
   changed: refreshAttachments,
+  send: (holder) => (S.chat.editing === holder ? sendEdit() : actions['chat-send']($('#chat-send'))),
 });
 function spaceHtml(c) {
   if (!c.messages?.length) return '';
@@ -842,6 +853,7 @@ function cancelEdit() {
 function sendEdit() {
   const c = S.chat, e = c.editing;
   if (!e || editLocked(c)) return;
+  if (!e.draft.trim() && docs.summing(e)) e.draft = t('chats.doc_sum_words');
   if (!e.draft.trim() && !e.attachments.length) return bad($('#chat-edit'));
   const request = chats.sendEdit(c, docs.outgoing(e));
   $('#chat-in')?.focus({ preventScroll: true });
@@ -1114,7 +1126,7 @@ export const actions = {
   async 'chat-send'(b) {
     const c = S.chat;
     if (chats.occupied(c) || attachBlocked(c)) return;
-    const box = $('#chat-in'), text = box ? box.value : draftText();
+    const box = $('#chat-in'), typed = box ? box.value : draftText(), text = !typed.trim() && docs.summing(c) ? t('chats.doc_sum_words') : typed;
     c.draft = text; // what is found in a document goes by it
     if (!text.trim() && !c.attachments?.length) return bad(box);
     // the button says no with a shake; the reason stands above the composer
@@ -1147,7 +1159,7 @@ export const actions = {
     const i = Number(b.dataset.i);
     c.attachments[i]?.doc?.drawing?.stop();
     c.attachments = removeAt(c.attachments, i);
-    if (isKept(c.attachments[i - 1])) c.attachments = removeAt(c.attachments, i - 1); // it is there for that part only
+    if (isKept(c.attachments[i - 1]) && !readInParts(c.attachments[i - 1])) c.attachments = removeAt(c.attachments, i - 1); // it is there for that part only
     c.attachError = attachFailureProblem(attachSessions.get(c));
     refreshAttachments(c);
     if (shownTarget() !== before) render();
