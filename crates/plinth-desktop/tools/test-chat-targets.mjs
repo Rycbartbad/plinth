@@ -276,6 +276,236 @@ test('what is chosen while a model starts is not taken back when it runs', async
   assert.deepEqual(targetsSet().map((x) => x.kind), ['service']);
 });
 
+test('a conversation with the service goes to a model of this PC that is started for it, and nothing goes to the service from then on', async () => {
+  await service();
+  const c = await open(CLOUD), send = async () => { h.type('only for this PC'); await act('chat-send'); };
+  await send();
+  fake.end(c.id, 'failed', { error: { code: 'chat_service_limit', params: { host: 'api.example.com', said: '' } } });
+  await settle();
+  fake.calls = [];
+  await starting(1);
+  assert.equal(cloudLine(), '');
+  // every way to ask while it starts, also with a button from before
+  const [question, reply] = [...c.messages.values()].slice(-2), old = { dataset: { id: String(reply.id) }, classList: $('#chat-send').classList, addEventListener() {} };
+  await send();
+  for (const action of ['chat-retry', 'chats-regenerate', 'chats-continue', 'chat-compact']) await act(action, old);
+  await act('chats-edit', { ...old, dataset: { id: String(question.id) }, closest: () => null });
+  await act('chats-edit-send');
+  await act('chats-edit-cancel');
+  await chat.send('an example', [], false);
+  const asked = () => fake.calls.filter(([cmd]) => /^chats_(send|edit|regenerate|continue|compact)$/.test(cmd)).map(([cmd]) => cmd);
+  assert.deepEqual(asked(), [], 'nothing is asked while it starts');
+  starts[0].runs();
+  await settle();
+  assert.deepEqual(c.target, TARGET(1));
+  assert.deepEqual([why(), cloudLine()], [null, '']);
+  assert.equal($('#chat-in').value, 'only for this PC');
+  await act('chat-send');
+  assert.deepEqual(asked(), ['chats_send']);
+  assert.equal(c.target.kind, 'local');
+});
+
+test('the same for one that is not sent yet', async () => {
+  await service();
+  chats.start();
+  await pick('chat-pick-service');
+  h.type('only for this PC');
+  await starting(1);
+  await act('chat-send');
+  assert.equal(h.calls('chats_create').length, 0);
+  starts[0].runs();
+  await settle();
+  await act('chat-send');
+  assert.deepEqual(h.calls('chats_create').map((r) => r.target), [{ kind: 'local' }]);
+});
+
+test('a conversation with the service stays with it when the model does not start, and says that it did not', async () => {
+  await service();
+  const c = await open(CLOUD);
+  await starting(1);
+  starts[0].fails('start_out_of_memory');
+  await settle();
+  assert.deepEqual(c.target, CLOUD);
+  assert.match(why(), /Beta-27B did not start/);
+  assert.ok(cloudLine().includes('api.example.com'), 'and where it goes is said again');
+});
+
+test('of the service and a model of this PC the one that was chosen last counts, also when it was the service again', async () => {
+  await service();
+  const c = await open(CLOUD);
+  await starting(1);
+  await pick('chat-pick-service');
+  starts[0].runs();
+  await settle();
+  assert.deepEqual(c.target, CLOUD);
+  // and the service that is chosen just before a start does not come after it
+  const save = gate();
+  await pick('chat-pick-running');
+  fake.hold.chats_set_target = save.wait;
+  await tap('chat-pick-service');
+  await starting(2);
+  save.open();
+  await settle();
+  starts[1].runs();
+  await settle();
+  assert.deepEqual(c.target, TARGET(2));
+});
+
+test('a service that is saved again while a model starts does not take the conversation back', async () => {
+  await service();
+  const c = await open(CLOUD);
+  await starting(1);
+  targets.addFor(S.chat, { addEventListener() {} });
+  await bridge.saveByok({ baseUrl: SERVICE.baseUrl, model: 'gpt-5', apiKey: 'k', previousRef: SERVICE.keyRef });
+  await settle();
+  starts[0].runs();
+  await settle();
+  assert.deepEqual(c.target, TARGET(1));
+});
+
+test('a model that another conversation takes the place of is not dropped without a word', async () => {
+  await service();
+  const c = await open(CLOUD), other = await open(TARGET(0));
+  await starting(1);
+  await chats.open(c.id);
+  await settle();
+  await starting(0);
+  await chats.open(other.id);
+  await settle();
+  await starting(2);
+  await chats.open(c.id);
+  await settle();
+  assert.match(why(), /Alpha-9B did not start/);
+  assert.ok(buttons().includes('Try again'));
+  assert.deepEqual(c.target, CLOUD);
+  for (const i of [0, 1]) { starts[i].runs(); await settle(); }
+  assert.deepEqual([starts.map((x) => x.i), c.target, other.target], [[1, 2], CLOUD, TARGET(2)]);
+});
+
+test('no copy is made while a model starts, for it would go to where the conversation went before', async () => {
+  await service();
+  const c = await open(CLOUD), id = String([...c.messages.values()].at(-1).id), old = { dataset: { id }, classList: $('#chat-send').classList, addEventListener() {} };
+  const item = async () => { await act('chats-message-menu', $(`[data-action="chats-message-menu"][data-id="${id}"]`)); const found = $('#chat-menu').querySelector('[data-action="chats-fork"]') || $(`.msg-actions [data-action="chats-fork"]`); return found; };
+  assert.equal((await item()).disabled, false);
+  await starting(1);
+  assert.equal((await item()).disabled, true);
+  await act('chats-fork', old);
+  assert.equal(h.calls('chats_fork').length, 0, 'also not with a button from before');
+  assert.equal(S.chat.cid, c.id);
+  starts[0].runs();
+  await settle();
+  assert.equal((await item()).disabled, false);
+  await act('chats-fork', old);
+  assert.notEqual(S.chat.cid, c.id);
+  assert.deepEqual(fake.conversations.get(S.chat.cid).target, TARGET(1));
+});
+
+test('who starts a model before a copy has come stays in the conversation it was started for', async () => {
+  await service();
+  const c = await open(CLOUD), g = gate();
+  fake.hold.chats_fork = g.wait;
+  void act('chats-fork', { dataset: { id: String([...c.messages.values()].at(-1).id) } });
+  await settle();
+  await starting(1);
+  g.open();
+  await settle();
+  assert.equal(S.chat.cid, c.id);
+  assert.match(why(), /Starting Beta-27B/);
+  starts[0].runs();
+  await settle();
+  assert.deepEqual(c.target, TARGET(1));
+});
+
+/** The five that send something. Each is pressed in a conversation of two questions, and can be pressed again. */
+const PICTURE = { kind: 'image', name: 'a.png', size: 3, mime: 'image/png', url: 'data:image/png;base64,YWFh' };
+const PRESSES = {
+  chats_send: () => act('chat-send'), chats_regenerate: () => chats.again(S.chat), chats_continue: () => chats.goOn(S.chat, 'Continue'),
+  chats_edit: () => chats.sendEdit(S.chat), chats_compact: () => chats.compact(S.chat),
+};
+const asked = () => fake.calls.filter(([cmd]) => Object.hasOwn(PRESSES, cmd)).map(([cmd]) => cmd);
+async function readyFor(cmd, target) {
+  runs(0);
+  starts = [];
+  const c = await h.open([['q', 'a'], ['q2', 'a2']], { target });
+  if (cmd === 'chats_send') { h.type('mine'); S.chat.attachments = [PICTURE]; }
+  if (cmd === 'chats_edit') { await chats.beginEdit(S.chat, [...c.messages.values()][2].id); Object.assign(S.chat.editing, { draft: 'changed', attachments: [PICTURE] }); }
+  fake.calls = [];
+  return c;
+}
+function untouched(cmd) {
+  assert.deepEqual([asked(), S.chat.messages.length], [[], 4], cmd);
+  if (cmd === 'chats_send') assert.deepEqual([$('#chat-in').value, S.chat.attachments.map((a) => a.name)], ['mine', ['a.png']]);
+  if (cmd === 'chats_edit') assert.deepEqual([S.chat.editing.draft, S.chat.editing.attachments.map((a) => a.name)], ['changed', ['a.png']]);
+}
+/** Presses while the conversation is read again, does `meanwhile`, and lets the reading end. */
+async function waiting(cmd, meanwhile) {
+  const g = gate();
+  fake.hold.chats_get = g.wait;
+  void chats.load(S.chat);
+  void PRESSES[cmd]();
+  await settle();
+  await meanwhile();
+  await settle();
+  g.open();
+  await settle();
+}
+
+test('a press goes where the page said at that moment or nowhere: another target while it waits stops it, and the next press goes there', async () => {
+  await service();
+  const ways = [[TARGET(0), CLOUD, () => pick('chat-pick-service')], [CLOUD, TARGET(0), () => pick('chat-pick-running')]];
+  for (const cmd of Object.keys(PRESSES)) for (const [from, to, choose] of ways) {
+    const c = await readyFor(cmd, from);
+    await waiting(cmd, choose);
+    untouched(cmd);
+    assert.deepEqual(c.target, to, cmd);
+    await PRESSES[cmd]();
+    assert.deepEqual([asked(), c.target], [[cmd], to], cmd);
+  }
+});
+
+test('a model that is started while a press waits stops it as well', async () => {
+  await service();
+  for (const cmd of Object.keys(PRESSES)) {
+    const c = await readyFor(cmd, CLOUD);
+    await waiting(cmd, () => starting(1));
+    untouched(cmd);
+    await PRESSES[cmd]();
+    untouched(cmd);
+    starts[0].runs();
+    await settle();
+    untouched(cmd);
+    await PRESSES[cmd]();
+    assert.deepEqual([asked(), c.target], [[cmd], TARGET(1)], cmd);
+  }
+});
+
+test('so does a target that was changed elsewhere and comes with the reading', async () => {
+  await service();
+  for (const cmd of Object.keys(PRESSES)) {
+    const c = await readyFor(cmd, TARGET(0));
+    await waiting(cmd, () => { c.target = CLOUD; c.version++; });
+    untouched(cmd);
+    assert.ok(cloudLine().includes('api.example.com'), 'now the page says it');
+    await PRESSES[cmd]();
+    assert.deepEqual(asked(), [cmd]);
+  }
+});
+
+test('a choice from before the press that is still being saved is no change: it is asked once, there', async () => {
+  await service();
+  for (const cmd of Object.keys(PRESSES)) for (const [from, to, action] of [[TARGET(0), CLOUD, 'chat-pick-service'], [CLOUD, TARGET(0), 'chat-pick-running']]) {
+    const c = await readyFor(cmd, from), g = gate();
+    fake.hold.chats_set_target = g.wait;
+    await tap(action);
+    void PRESSES[cmd]();
+    await settle();
+    assert.deepEqual(asked(), [], cmd);
+    g.open();
+    await settle();
+    assert.deepEqual([asked(), c.target], [[cmd], to], cmd);
+  }
+});
+
 test('another model that is chosen while one starts comes after it; of several the last', async () => {
   const c = await open(TARGET(0));
   await starting(1);
@@ -668,8 +898,7 @@ test('the model of the conversation is not running: start it, or choose another'
   starts[0].runs();
   await settle();
   assert.equal(why(), null);
-  assert.equal(targetsSet().length, 0, 'it was the target all along');
-  assert.equal(c.version, 1);
+  assert.equal(c.target.model, TARGET(1).model);
 });
 
 test('a model that is started in the Studio is said to be starting, also here', async () => {
