@@ -23,8 +23,8 @@ const READS = 5;
 
 /** A conversation that does not exist yet: it is made with its first message. */
 export const blank = (temporary = false) => ({
-  cid: null, meta: null, temporary, version: 0, messages: [], summary: null, draft: '', attachments: [], attachError: null,
-  busy: false, id: null, sending: false, compacting: null, compact: null, unsaved: null, error: null, stats: null, early: [],
+  cid: null, meta: null, temporary, version: 0, messages: [], summary: null, draft: '', attachments: [], attachError: null, queue: [], pendingQueueTexts: null, settledTurn: null,
+  busy: false, id: null, sending: false, compacting: null, endedCompaction: null, settledCompact: null, compact: null, unsaved: null, error: null, stats: null, early: [],
   loading: null, loaded: true, from: null, doing: null, editing: null, edits: new Map(),
   pick: null, pinned: null, began: null, choices: 0, choosing: null, want: null, launchError: null,
   settings: null, settingsError: null, configuring: null,
@@ -57,6 +57,9 @@ const deleting = new Set();
 export const news = { any: true };
 export function changed() { news.any = true; notify('chat'); }
 assistants.onChange(changed);
+/** Tell chat.js how a turn or summary settled, so this view's queue is drained or restored. */
+let settledHandler = () => {};
+export const onSettled = (fn) => { settledHandler = fn; };
 const coded = (e) => (e?.code ? { code: e.code, params: e.params || {}, next: e.next || [] } : { what: e?.message || String(e), why: '' });
 /** Whether the backend would refuse another turn: it writes a reply or a summary, or has one that is not saved. */
 const taken = (v) => !!(v.busy || v.sending || v.compacting || v.unsaved);
@@ -150,7 +153,7 @@ const switched = (v, answer) => (answer.conversation.version < v.version ? load(
 export function load(v) {
   if (v.cid == null) return Promise.resolve();
   if (v.loading) return v.loading;
-  const cid = v.cid;
+  const cid = v.cid, wasBusy = v.busy, request = v.id, wasCompacting = v.compacting, beforeSummary = v.summary;
   v.loading = (async () => {
     try {
       let answer, tries = READS;
@@ -158,6 +161,9 @@ export function load(v) {
       do answer = await api.chatsGet(cid); while (answer.conversation.version < v.version && --tries);
       if (!tries) throw Object.assign(new Error('stale'), { stale: true });
       show(v, answer);
+      // A completed reply read while a turn was active settles the queue even if its terminal event never arrives.
+      if (wasBusy && !v.busy) settleTurn(v, request, loadedOutcome(v));
+      if (wasCompacting && !v.compacting) v.endedCompaction = wasCompacting;
       v.loaded = true;
       v.loadError = null;
     } catch (e) {
@@ -166,6 +172,10 @@ export function load(v) {
     } finally {
       v.loading = null;
       catchUp(v);
+      if (wasCompacting && v.endedCompaction === wasCompacting) {
+        v.endedCompaction = null;
+        settleCompact(v, wasCompacting, v.summary && JSON.stringify(v.summary) !== JSON.stringify(beforeSummary) ? 'compact-done' : 'compact-error');
+      }
       if (S.chat === v) changed();
     }
   })();
@@ -246,7 +256,7 @@ let unmade = S.chat;
  *  each has a row in the list until it is sent or emptied. */
 export const unsent = [];
 /** Whether something is written or attached that is not sent yet. */
-export const begun = (v) => !!(v.draft || v.attachments?.length || v.reading?.());
+export const begun = (v) => !!(v.draft || v.attachments?.length || v.queue?.length || v.reading?.());
 /** Whether a new conversation keeps what it shows: something is in it, or an assistant, options or a model were chosen by hand. */
 export const settled = (v) => !!(begun(v) || v.sending || v.pick || v.settings);
 function sent(v) { const i = unsent.indexOf(v); if (i >= 0) unsent.splice(i, 1); }
@@ -283,7 +293,7 @@ export function start(temporary = false) {
   changed();
 }
 
-const wanted = (v) => v === S.chat || occupied(v) || v.loading || v.draft || v.attachments?.length || v.editing || v.edits?.size || v.want || v.settings || v.reading?.();
+const wanted = (v) => v === S.chat || occupied(v) || v.loading || v.draft || v.attachments?.length || v.queue?.length || v.editing || v.edits?.size || v.want || v.settings || v.reading?.();
 function prune() {
   const spare = [...views.values()].filter((v) => !wanted(v));
   for (const v of spare.slice(0, Math.max(0, spare.length - KEEP))) views.delete(v.cid);
@@ -888,8 +898,9 @@ async function ask(v, command, { user = null, beside = [], besideUser = [], word
     return true;
   } catch (e) {
     if (here()) v.messages = [...v.messages.filter((m) => m !== reply && m !== user), ...rest]; else lost = v.cid != null && !v.made;
-    undone();
     v.error = coded(e);
+    settledHandler(v, 'failed');
+    undone();
     if (v.made) {
       // it was only made for this message, and an empty conversation in the list helps nobody
       const cid = v.cid;
@@ -933,6 +944,7 @@ export function compact(v) {
       live.add(v.cid);
     } catch (e) {
       v.compactError = coded(e);
+      settledHandler(v, 'compact-error');
       if (e.code === 'chat_changed') await load(v);
     }
     v.sending = false;
@@ -975,14 +987,46 @@ function route(apply) {
   };
 }
 
+function ending(p) {
+  if (p.save_error) return 'unsaved';
+  if (p.error) return 'failed';
+  return ['done', 'stopped', 'failed', 'refused', 'interrupted'].includes(p.status) ? p.status : 'failed';
+}
+function loadedOutcome(v) {
+  if (v.unsaved) return 'unsaved';
+  const m = v.messages.at(-1);
+  if (m?.role !== 'assistant' || m.done === false) return 'failed';
+  if (m.failed) return 'failed';
+  if (m.cancelled) return 'stopped';
+  if (m.refused) return 'refused';
+  if (m.interrupted) return 'interrupted';
+  return m.status === 'done' ? 'done' : 'failed';
+}
+function settleTurn(v, request, outcome) {
+  const key = request != null ? request : `load:${outcome}:${v.version ?? 0}`;
+  if (v.settledTurn === key) return;
+  v.settledTurn = key;
+  settledHandler(v, outcome);
+}
+function settleCompact(v, request, outcome) {
+  const key = request != null ? request : `compact:${outcome}:${v.version ?? 0}`;
+  if (v.settledCompact === key) return;
+  v.settledCompact = key;
+  settledHandler(v, outcome);
+}
 function onDelta(v, p) {
   if (p.id !== v.id) return;
   const m = v.messages.findLast((x) => x.id === p.reply);
   if (!m && p.done && v.busy) {
     // the reply is not on the page any more (it was deleted while it was written), but the conversation is free again
+    const outcome = ending(p);
     ended(v, p);
+    settleTurn(v, p.id, outcome === 'done' ? 'interrupted' : outcome);
   }
-  if (!m || m.done) return;
+  if (!m || m.done) {
+    if (p.done) settleTurn(v, p.id, ending(p));
+    return;
+  }
   if (!p.done) {
     m.requestId = p.id;
     if (p.reading) { m.reading = p.reading; if (S.chat === v) changed(); return; } // a document is read; the reply has not begun
@@ -1005,6 +1049,8 @@ function onDelta(v, p) {
   m.stats = figures({}, p); // what was counted on the way does not stand in for what is not known at the end
   v.busy = false;
   v.error = p.error || null;
+  const outcome = ending(p);
+  if (outcome !== 'done') settleTurn(v, p.id, outcome);
   const question = m.refused ? refuse(v, m) : null;
   if (question && !v.draft && !v.attachments.length && !v.reading?.()) {
     // nothing of it left this PC: its words and files are back in the composer, unless something else was begun there
@@ -1013,6 +1059,7 @@ function onDelta(v, p) {
   }
   if (p.save_error) { v.unsaved = { reply: p.reply, error: p.save_error }; changed(); return; }
   ended(v, p);
+  if (outcome === 'done') settleTurn(v, p.id, 'done');
 }
 /** The end of a reply is saved: the conversation is free, and what is saved is read. */
 function ended(v, p) {
@@ -1041,11 +1088,14 @@ function toolRoute(p) {
   else onTool(v, p);
 }
 function onCompact(v, p) {
-  if (p.id !== v.compacting) return;
+  const replay = p.done && v.endedCompaction === p.id;
+  if (p.id !== v.compacting && !replay) return;
   if (!p.done) { v.compact = { pass: p.pass, part: p.part, parts: p.parts }; if (S.chat === v) changed(); return; }
+  if (replay) v.endedCompaction = null;
   Object.assign(v, { compacting: null, compact: p.cancelled ? { stopped: true } : null, compactError: p.error || null });
   live.delete(v.cid);
   if (p.version != null) { known(v, p.version); void load(v); }
+  settleCompact(v, p.id, p.cancelled ? 'compact-stopped' : p.error ? 'compact-error' : 'compact-done');
   changed();
 }
 chatEvents.delta = route(onDelta);
