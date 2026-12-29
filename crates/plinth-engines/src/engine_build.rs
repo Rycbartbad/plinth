@@ -526,12 +526,15 @@ pub enum DefaultBuildChoice {
 /// The default build choice shared by management `load` and `/models/fit` when the request names no build.
 /// For llama.cpp a library without an `active.json` must keep the adapter's hardware-aware selection rather
 /// than pin the first build in backend-rank order; for Strata it must keep the model-aware fallback to the
-/// build whose converted files are ready rather than pin the newest installation. An active pointer and
-/// explicit choices still pin exactly in both cases, and a broken pointer is never treated as absent.
+/// build whose converted files are ready rather than pin the newest installation; for Basalt it must keep
+/// the model-aware fallback that leaves a `qwen35moe` model on an older compatible build when the active
+/// official 0.12.0+ release no longer ships that architecture. The active build still comes first in the
+/// adapter's installed order, explicit choices still pin exactly in every case, and a broken pointer is never
+/// treated as absent.
 pub fn default_build_choice(lib: &Library, engine: EngineId) -> DefaultBuildChoice {
     let selection = selected_build_state(lib, engine, None);
     if selection.active_absent {
-        if matches!(engine, EngineId::LlamaCpp | EngineId::Strata) {
+        if matches!(engine, EngineId::LlamaCpp | EngineId::Strata | EngineId::Basalt) {
             return DefaultBuildChoice::Unpinned;
         }
         return match selection.build {
@@ -540,6 +543,7 @@ pub fn default_build_choice(lib: &Library, engine: EngineId) -> DefaultBuildChoi
         };
     }
     match selection.build {
+        Some(_) if engine == EngineId::Basalt => DefaultBuildChoice::Unpinned,
         Some(build) => DefaultBuildChoice::Pinned(build.build),
         None => DefaultBuildChoice::MissingActive,
     }
@@ -758,6 +762,41 @@ pub fn write_engine_json(dir: &Path, meta: &BuildMeta, mode: InstallMode, manife
     let path = dir.join(ENGINE_JSON);
     std::fs::create_dir_all(dir).at(dir)?;
     std::fs::write(&path, serde_json::to_vec_pretty(&json).map_err(|source| Error::Json { path: path.clone(), source })?).at(&path)
+}
+
+const OFFICIAL_RELEASE_KEY: &str = "official_release";
+
+/// Marks a build folder imported from an official Basalt release package: the folder's files were checked against the
+/// official release archive or executable (not compiled locally with the same version string). The fact is kept beside
+/// `engine.json`'s fields as extra metadata; older readers ignore it, and a user-built binary never gets it.
+pub fn mark_official_release(dir: &Path) -> Result<()> {
+    let path = dir.join(ENGINE_JSON);
+    let bytes = std::fs::read(&path).at(&path)?;
+    let mut value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|source| Error::Json { path: path.clone(), source })?;
+    let Some(obj) = value.as_object_mut() else {
+        return Err(Error::Unsupported(format!("{} is not a JSON object.", path.display())));
+    };
+    obj.insert(OFFICIAL_RELEASE_KEY.into(), serde_json::Value::Bool(true));
+    let tmp = dir.join(".engine.json.official.tmp");
+    let payload = serde_json::to_vec_pretty(&value).map_err(|source| Error::Json { path: path.clone(), source })?;
+    if let Err(source) = std::fs::write(&tmp, payload).at(&tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(source);
+    }
+    if let Err(source) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(Error::Io { path, source });
+    }
+    Ok(())
+}
+
+/// Whether this library build was imported from a verified official release package (`mark_official_release`).
+pub fn is_official_release_build(dir: &Path) -> bool {
+    std::fs::read(dir.join(ENGINE_JSON))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|value| value.get(OFFICIAL_RELEASE_KEY).and_then(serde_json::Value::as_bool))
+        .unwrap_or(false)
 }
 
 /// The bytes of an existing library build's `engine.json` with only the recorded `components` paths rewritten.
@@ -1144,6 +1183,19 @@ mod tests {
         let poly_new = written_build(&lib, EngineId::Polystrata, "0.1.66", Backend::Cuda13);
         assert_eq!(selected_build(&lib, EngineId::Polystrata, Some(&poly_old)).map(|b| b.build), Some(poly_old.clone()));
         assert_eq!(default_build_choice(&lib, EngineId::Polystrata), DefaultBuildChoice::Pinned(poly_new));
+    }
+
+    #[test]
+    fn basalt_default_load_stays_model_aware_for_retained_builds() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let old = written_build(&lib, EngineId::Basalt, "v0.11.0", Backend::Cuda13);
+        let new = written_build(&lib, EngineId::Basalt, "v0.12.0", Backend::Cuda13);
+        assert_eq!(default_build_choice(&lib, EngineId::Basalt), DefaultBuildChoice::Unpinned, "no pointer: Basalt keeps model-aware selection");
+        crate::active::write(&lib, EngineId::Basalt, &new.dir_name(), Some(&old.dir_name()), "basalt default test").unwrap();
+        assert_eq!(default_build_choice(&lib, EngineId::Basalt), DefaultBuildChoice::Unpinned, "active newer build: adapter may keep qwen35moe on the older compatible build");
+        std::fs::remove_dir_all(lib.build_dir(EngineId::Basalt, &new.dir_name())).unwrap();
+        assert_eq!(default_build_choice(&lib, EngineId::Basalt), DefaultBuildChoice::MissingActive, "a broken pointer is never treated as absent");
     }
 
     #[test]
