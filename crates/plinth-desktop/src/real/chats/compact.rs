@@ -530,7 +530,16 @@ pub(super) fn scale_of(path: &RequestPath, own: &Own) -> f64 {
     let mut before = own.system(path.summary.as_ref().map(|s| s.content.as_str())).map_or((0, 0), |s| add(&s));
     let since = path.summary.as_ref().map_or(0, |s| s.created_at);
     for m in &path.messages {
-        let prompt = m.usage.as_ref().and_then(|u| u["prompt_tokens"].as_u64()).filter(|n| *n > 0 && m.created_at >= since);
+        let prompt = m
+            .usage
+            .as_ref()
+            .and_then(|u| {
+                // With last-round fields present a missing last prompt is not filled from the sums over all rounds.
+                let marked = u.get("last_prompt_tokens").is_some() || u.get("last_total_tokens").is_some();
+                let value = if marked { u["last_prompt_tokens"].as_u64() } else { u["prompt_tokens"].as_u64() };
+                value.filter(|n| *n > 0)
+            })
+            .filter(|n| *n > 0 && m.created_at >= since);
         if let Some(prompt) = prompt {
             if before.0 >= 600 && plausible(prompt, before.1) {
                 scale = (prompt as f64 * 3.0 / before.1 as f64).min(3.0);
