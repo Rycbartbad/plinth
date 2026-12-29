@@ -81,7 +81,21 @@ impl ChatStore {
         if !read_only {
             // Additive tables only: `user_version` stays 1 and no existing row or table changes.
             let tx = opened.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let had_imported: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'imported_messages')",
+                [],
+                |r| r.get(0),
+            )?;
             tx.execute_batch(open::TOOLS_SCHEMA)?;
+            if !had_imported {
+                // A database from before this table: every message an imported conversation already holds counts as
+                // brought in by the import. Messages written after this open are not among them.
+                tx.execute(
+                    "INSERT OR IGNORE INTO imported_messages (message_id)
+                     SELECT m.id FROM messages m JOIN conversations c ON c.id = m.conversation_id WHERE c.imported_target IS NOT NULL",
+                    [],
+                )?;
+            }
             #[cfg(test)]
             if crate::tests::fail_tools_schema_now() {
                 return Err(Error::Database(0));
@@ -371,7 +385,7 @@ impl Inner {
     }
 
     /// Writes what has been buffered for a reply, text and round together, in one transaction.
-    fn flush_pending(&mut self, reply: MessageId) -> Result<bool> {
+    pub(crate) fn flush_pending(&mut self, reply: MessageId) -> Result<bool> {
         let Some(p) = self.pending.get(&reply) else { return Ok(false) };
         if p.content.is_empty() && p.thinking.is_empty() && !p.round.as_ref().is_some_and(|r| r.dirty) {
             return Ok(false);
