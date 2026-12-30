@@ -46,6 +46,8 @@ pub struct Chats {
     dir: PathBuf,
     /// The Pi RPC host: one lazy child process per active Pi conversation.
     pi: pi::PiHost,
+    /// File originals before Pi's write/edit, post hashes, diffs and per-reply undo, under the data folder.
+    changes: Arc<pi::changes::Changes>,
     saved: tokio::sync::Mutex<Saved>,
     temporary: Mutex<Option<Arc<ChatStore>>>,
     turns: Mutex<Turns>,
@@ -82,15 +84,16 @@ pub struct Chats {
 /// One tool call that waits for the page's decision. In memory only.
 pub(super) struct DecisionSlot {
     pub conversation: ConversationId,
-    pub server: String,
-    pub tool: String,
-    pub destination: String,
+    /// Whether this call may be remembered for the conversation (inside writes/edits and reads may; outside writes never).
+    pub remember_allowed: bool,
     pub tx: oneshot::Sender<Decision>,
 }
 
 /// The page's answer to one waiting call.
+#[derive(Clone, Copy)]
 pub(super) struct Decision {
     pub allow: bool,
+    pub remember: bool,
 }
 
 /// Why Plinth closes its conversations.
@@ -130,6 +133,7 @@ impl Chats {
     pub fn new(dir: PathBuf) -> Chats {
         Chats {
             pi: pi::PiHost::new(dir.clone()),
+            changes: Arc::new(pi::changes::Changes::new(&dir)),
             dir,
             saved: tokio::sync::Mutex::new(Saved::Unopened),
             temporary: Mutex::default(),
@@ -198,7 +202,14 @@ impl Chats {
             let dir = self.dir.clone();
             let opened = tokio::task::spawn_blocking(move || ChatStore::open(&dir)).await.unwrap_or(Err(Error::Database(0)));
             *saved = match opened {
-                Ok((store, report)) => Saved::Open(Arc::new(store), report),
+                Ok((store, report)) => {
+                    let store = Arc::new(store);
+                    // Conversations that were purged at startup must not leave their original snapshots behind.
+                    if let Ok(ids) = store.conversation_ids() {
+                        self.changes.retain_conversations(&ids);
+                    }
+                    Saved::Open(store, report)
+                }
                 Err(e) => Saved::Failed(e),
             };
         }
@@ -324,18 +335,20 @@ impl Chats {
             }
             decisions.remove(&(request.to_string(), seq)).expect("it is there")
         };
-        let DecisionSlot { tx, server, tool, destination, .. } = slot;
-        let remember = allow && remember;
-        if remember {
-            self.grants.lock().unwrap_or_else(|p| p.into_inner()).insert((id, server.clone(), tool.clone()), destination);
-        }
-        if tx.send(Decision { allow }).is_err() {
-            if remember {
-                self.grants.lock().unwrap_or_else(|p| p.into_inner()).remove(&(id, server, tool));
-            }
+        let DecisionSlot { tx, remember_allowed, .. } = slot;
+        let remember = allow && remember && remember_allowed;
+        if tx.send(Decision { allow, remember }).is_err() {
             return Err(Coded::new(Code::ChatToolGone));
         }
         Ok(())
+    }
+
+    /// Records a remembered tool only after the host's own checks (such as saving the original before a write) passed.
+    pub(super) fn remember_grant(&self, id: ConversationId, server: &str, tool: &str, destination: &str) {
+        self.grants
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert((id, server.to_string(), tool.to_string()), destination.to_string());
     }
 
     /// The tools this conversation is allowed to call without asking again, for the page to show.
@@ -495,7 +508,7 @@ impl Chats {
     /// Purges what can no longer be undone, ten seconds from now. If that fails it is tried again until it works; whatever is left
     /// when Plinth quits is purged when the store opens.
     fn purge_later(&self, store: &Arc<ChatStore>) {
-        let (store, undo) = (Arc::downgrade(store), self.undo);
+        let (store, undo, changes) = (Arc::downgrade(store), self.undo, self.changes.clone());
         tokio::spawn(async move {
             // a little later than the undo time, which is measured by another clock
             let mut wait = undo + Duration::from_millis(100);
@@ -503,10 +516,15 @@ impl Chats {
                 tokio::time::sleep(wait).await;
                 let Some(store) = store.upgrade() else { return };
                 let until = plinth_chatstore::now_ms() - undo.as_millis() as i64;
-                if on(&store, move |s| s.purge_deleted(until)).await.is_ok() {
-                    return;
+                match on(&store, move |s| s.purge_deleted_collect(until)).await {
+                    Ok((_, purged)) => {
+                        for id in purged {
+                            changes.delete_conversation(id);
+                        }
+                        return;
+                    }
+                    Err(_) => wait = PURGE_AGAIN,
                 }
-                wait = PURGE_AGAIN;
             }
         });
     }
