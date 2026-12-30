@@ -582,6 +582,7 @@
   "engines.engine_objects": "Engine list",
   "engines.eyebrow": "Runtime engines",
   "engines.intro": "Engines are the programs that run model files. Manage installs, versions, engine folders and builds already on this PC here; each card marks whether it fits the current model.",
+  "engines.llama_guide": "Choose a GGUF model and install llama.cpp from the Prepare page (a usable build on this PC is reused; large downloads ask first). You can also scan an existing engine folder below.",
   "engines.build_active": "Active",
   "engines.build_previous": "Previous",
   "engines.installed_builds_incomplete": "Some build entries could not be read and are not shown. Run <code>plinth engine list</code> for the full list.",
