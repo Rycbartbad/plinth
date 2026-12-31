@@ -31,7 +31,11 @@ test('the object-first rail model and engines exist, and prepare is not a tabbed
 test('the instances screen is a Studio tab without a rail entry of its own, and the shell has its panel', () => {
   const rail = readFileSync(path.join(js, 'rail.js'), 'utf8');
   const ids = [...rail.matchAll(/\{ id: '(\w+)'/g)].map((m) => m[1]);
-  assert.deepEqual(ids, ['workspace', 'models', 'engines', 'chat', 'monitor', 'settings', 'help'], '运行管理 is inside the workspace');
+  assert.deepEqual(ids, ['workspace', 'models', 'engines', 'chat', 'live', 'monitor', 'settings', 'help'], '运行管理 is inside the workspace and Live sits after Chat');
+  assert.ok(TITLES.live, 'live has a page title');
+  assert.equal(parse('#/live').view, 'live');
+  assert.equal(parse('#/live').panel, 'live');
+  assert.match(rail, /\{ id: 'live', icon: 'bolt', label: lz\('nav\.live'\) \}/, 'the entry has an icon and a catalog label (no CJK in code)');
   assert.deepEqual(route('#/instances'), { view: 'workspace', tab: 'instances', panel: 'instances', model: '', moved: true, canonical: '#/workspace/instances' }, 'the old address still works');
   // The panel, its page head target and the module the router calls are the three places a view has to exist in.
   const html = readFileSync(path.join(ui, 'index.html'), 'utf8');
@@ -116,7 +120,7 @@ test('the persistent downloads page is one view behind the top bar, and its old 
 test('the rail and the old addresses are unchanged by the downloads entry, and the model page keeps its object tabs', () => {
   const rail = readFileSync(path.join(js, 'rail.js'), 'utf8');
   const ids = [...rail.matchAll(/\{ id: '(\w+)'/g)].map((m) => m[1]);
-  assert.deepEqual(ids, ['workspace', 'models', 'engines', 'chat', 'monitor', 'settings', 'help'], 'downloads is not a rail object');
+  assert.deepEqual(ids, ['workspace', 'models', 'engines', 'chat', 'live', 'monitor', 'settings', 'help'], 'downloads is not a rail object');
   for (const [hash, canonical] of [['#/tuning', '#/prepare/config'], ['#/assets', '#/models/downloaded'], ['#/logs', '#/monitor/logs'], ['#/feedback', '#/help/feedback'], ['#/prepare/confirm', '#/prepare'], ['#/monitor/hist', '#/monitor/logs']]) {
     assert.equal(route(hash).canonical, canonical, `${hash} still lands on ${canonical}`);
   }
