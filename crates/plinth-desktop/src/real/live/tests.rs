@@ -1141,7 +1141,7 @@ async fn context_full_auto_renews_with_recap_and_expires_old_cards() {
     *app.live.engine.lock().await = Some(LiveEngine {
         child: Some(child), job: None, poly_job: None, pid: 0, port, exe: "fake".into(), model: "model.gguf".into(),
         poly: None, kind: "llama_cpp", poly_pid: None, poly_port: None, poly_log: None, server_log: None,
-        temp_dir: temp, params: json!({"max_spoken_tokens": 24}), generation: 1,
+        temp_dir: temp, params: json!({"max_spoken_tokens": 24}), generation: 1, voice_root: None, voice_id: None,
     });
 
     let summary = super::build_context_summary(&app);
@@ -1246,7 +1246,7 @@ async fn hiding_to_tray_stops_live_engine_and_session() {
     *app.live.engine.lock().await = Some(LiveEngine {
         child: Some(child), job: None, poly_job: None, pid: 0, port: 1, exe: "fake".into(), model: "m.gguf".into(),
         poly: None, kind: "llama_cpp", poly_pid: None, poly_port: None, poly_log: None, server_log: None,
-        temp_dir: temp, params: json!({}), generation: 3,
+        temp_dir: temp, params: json!({}), generation: 3, voice_root: None, voice_id: None,
     });
     super::stop_for_window_hide(&app, &handle);
     let evs = wait_events_until(&events, std::time::Duration::from_secs(5), |evs| evs.iter().any(|e| e["type"] == "live.stopped")).await;
@@ -1416,6 +1416,8 @@ async fn kill_owned_stops_only_the_child_this_engine_started() {
         temp_dir: temp.clone(),
         params: json!({}),
         generation: 1,
+        voice_root: None,
+        voice_id: None,
     };
     let mut other: std::process::Child = other;
     assert!(engine.alive());
@@ -1495,4 +1497,186 @@ async fn real_engine_starts_with_the_chosen_context() {
     eprintln!("REAL session alive after 3 units: {}", super::status(&app).await["session"]["active"]);
     super::stop(&app, &handle).await;
     assert!(!super::status(&app).await["engine"]["running"].as_bool().unwrap_or(true));
+}
+const VOICE_TEST_FILES: &[voices::VoiceFile] = &[
+    voices::VoiceFile { name: "prompt_cache.gguf", bytes: 4, sha256: "770e607624d689265ca6c44884d0807d9b054d23c473c106c72be9de08b7376c" },
+    voices::VoiceFile { name: "reference.wav", bytes: 4, sha256: "770e607624d689265ca6c44884d0807d9b054d23c473c106c72be9de08b7376c" },
+];
+
+#[test]
+fn voice_catalogue_pins_sizes_hashes_and_keeps_the_builtin_default() {
+    assert_eq!(voices::VOICE_REPO_REVISION.len(), 40, "the voice repository revision is a pinned commit");
+    assert!(voices::VOICE_REPO_REVISION.bytes().all(|b| b.is_ascii_hexdigit()));
+    let ids: Vec<&str> = voices::VOICE_PRESETS.iter().map(|v| v.id).collect();
+    assert_eq!(ids, ["qingling", "xiyin", "lively_girl", "warm_female", "cool_female", "calm_male", "bright_male", "neutral"]);
+    assert!(voices::find_voice("default").is_none(), "the built-in default is not a downloadable preset");
+    assert!(voices::is_known_voice("default"));
+    assert!(!voices::is_known_voice("reserved_id"));
+    assert!(!voices::is_known_voice("unknown"));
+    for preset in voices::VOICE_PRESETS {
+        assert!(!preset.id.is_empty());
+        assert_eq!(preset.files.len(), 2);
+        let names: Vec<&str> = preset.files.iter().map(|f| f.name).collect();
+        assert_eq!(names, ["prompt_cache.gguf", "reference.wav"]);
+        for f in preset.files {
+            assert!(f.bytes > 0, "{}/{}", preset.id, f.name);
+            assert_eq!(f.sha256.len(), 64, "{}/{}", preset.id, f.name);
+            assert!(f.sha256.bytes().all(|b| b.is_ascii_hexdigit()), "{}/{}", preset.id, f.name);
+        }
+        assert!(voices::total_bytes(preset) > 190_000_000, "{} has its cache size", preset.id);
+    }
+    let d = tempfile::tempdir().unwrap();
+    let app = crate::real::state::App::for_test(d.path());
+    assert_eq!(voices::selected_voice(&app), "default");
+    app.ui.lock().unwrap()[voices::SELECTED_VOICE_KEY] = json!("not-a-voice");
+    assert_eq!(voices::selected_voice(&app), "default");
+    voices::remember_selected_voice(&app, "cool_female");
+    assert_eq!(voices::selected_voice(&app), "cool_female");
+    voices::remember_selected_voice(&app, "reserved_id");
+    assert_eq!(voices::selected_voice(&app), "cool_female", "an unknown id is never stored");
+    let status = voices::status_json(&app, d.path());
+    assert_eq!(status["selected"], "cool_female");
+    assert_eq!(status["default"], "default");
+    assert_eq!(status["items"].as_array().unwrap().len(), 9);
+    assert_eq!(status["items"][0]["id"], "default");
+    assert_eq!(status["items"][0]["builtin"], true);
+    assert_eq!(status["items"][0]["installed"], true);
+    assert_eq!(status["items"][1]["installed"], false);
+    assert_eq!(status["items"][1]["bytes"], voices::total_bytes(&voices::VOICE_PRESETS[0]));
+}
+
+#[test]
+fn voice_files_are_verified_by_size_and_sha_and_overlay_swaps_only_the_cache() {
+    use sha2::{Digest, Sha256};
+    let preset = voices::VoicePreset { id: "test_voice", files: VOICE_TEST_FILES };
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path().join("voice");
+    assert_eq!(voices::check_voice_dir(&dir, &preset), voices::VoiceCheck::Missing);
+    std::fs::create_dir_all(&dir).unwrap();
+    for f in preset.files {
+        std::fs::write(dir.join(f.name), b"good").unwrap();
+    }
+    let sha = Sha256::digest(b"good");
+    let hex: String = sha.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(hex, VOICE_TEST_FILES[0].sha256);
+    assert_eq!(voices::check_voice_dir(&dir, &preset), voices::VoiceCheck::Ready);
+    std::fs::write(dir.join("reference.wav"), b"bad!").unwrap();
+    assert!(matches!(voices::check_voice_dir(&dir, &preset), voices::VoiceCheck::Invalid(_)), "size mismatch is refused");
+    std::fs::write(dir.join("reference.wav"), b"evil").unwrap();
+    assert!(matches!(voices::check_voice_dir(&dir, &preset), voices::VoiceCheck::Invalid(_)), "hash mismatch is refused");
+
+    // Overlay: hard links of the model and companions; only token2wav-gguf/prompt_cache.gguf is the voice's.
+    let root = tempfile::tempdir().unwrap();
+    let model_dir = root.path().join("models_fit");
+    std::fs::create_dir_all(&model_dir).unwrap();
+    std::fs::write(model_dir.join(FIT_MODEL_FILE), b"model").unwrap();
+    for rel in MODEL_COMPONENTS {
+        let p = model_dir.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, if *rel == "token2wav-gguf/prompt_cache.gguf" { b"original".as_slice() } else { b"companion".as_slice() }).unwrap();
+    }
+    let voice_cache = dir.join("prompt_cache.gguf");
+    let overlay = voices::prepare_overlay(&model_dir.join(FIT_MODEL_FILE), "test_voice", &voice_cache, 7).unwrap();
+    assert!(overlay.model_path.is_file());
+    assert_eq!(overlay.model_path.file_name().unwrap(), FIT_MODEL_FILE);
+    assert_eq!(std::fs::read(overlay.root.join("token2wav-gguf/prompt_cache.gguf")).unwrap(), b"good");
+    assert_eq!(std::fs::read(overlay.root.join("vision/MiniCPM-o-5_5-vision-F16.gguf")).unwrap(), b"companion");
+    assert_eq!(std::fs::read(overlay.root.join("tts/MiniCPM-o-5_5-tts-F16.gguf")).unwrap(), b"companion");
+    assert_eq!(std::fs::read(model_dir.join("token2wav-gguf/prompt_cache.gguf")).unwrap(), b"original", "the user's model folder is untouched");
+    assert!(overlay.root.starts_with(&model_dir), "the overlay is inside the model folder so mount points stay on one filesystem");
+    let overlay_root = overlay.root.clone();
+    assert!(overlay_root.to_string_lossy().contains("-g7"), "the generation is part of the overlay path: {}", overlay_root.display());
+    // Two starts of the same model and voice have distinct overlays; stale cleanup of the old one
+    // leaves the newer start's model and companions in place.
+    let newer = voices::prepare_overlay(&model_dir.join(FIT_MODEL_FILE), "test_voice", &voice_cache, 8).unwrap();
+    assert_ne!(newer.root, overlay_root);
+    voices::remove_overlay(&overlay_root);
+    assert!(!overlay_root.exists());
+    assert!(newer.model_path.is_file(), "removing the stale overlay keeps the newer one");
+    assert!(newer.root.join("token2wav-gguf/prompt_cache.gguf").is_file());
+    voices::remove_overlay(&newer.root);
+    assert!(!newer.root.exists());
+    assert!(std::fs::read(model_dir.join("token2wav-gguf/prompt_cache.gguf")).is_ok());
+}
+
+#[test]
+fn session_init_with_voice_adds_the_reference_audio_segment_and_default_stays_unchanged() {
+    let plain = session_init_message_with_context("omni", 24, None);
+    let plain_segments = plain["payload"]["system"]["segments"].as_array().unwrap();
+    assert_eq!(plain_segments.len(), 2);
+    assert!(plain_segments.iter().all(|s| s["kind"] == "text" && s.get("audio").is_none()));
+    assert!(plain_segments[0]["text"].as_str().unwrap().contains("user_video_slot"));
+
+    let voiced = session_init_message_with_voice("omni", 24, None, Some("UklGRg=="));
+    let segs = voiced["payload"]["system"]["segments"].as_array().unwrap();
+    assert_eq!(segs.len(), 5);
+    assert_eq!(segs[0], plain_segments[0]);
+    assert_eq!(segs[1], plain_segments[1]);
+    assert_eq!(segs[3]["kind"], "audio");
+    assert_eq!(segs[3]["audio"]["source"], "base64");
+    assert_eq!(segs[3]["audio"]["format"], "wav");
+    assert_eq!(segs[3]["audio"]["data"], "UklGRg==");
+    assert!(segs[2]["text"].as_str().unwrap().contains("模仿音频样本的音色"));
+    assert!(segs[4]["text"].as_str().unwrap().contains("用这种声音模式"));
+
+    let renewed = session_init_message_with_voice("omni", 24, Some("earlier recap"), Some("UklGRg=="));
+    let rsegs = renewed["payload"]["system"]["segments"].as_array().unwrap();
+    assert_eq!(rsegs.len(), 6);
+    assert_eq!(rsegs[2]["text"], "earlier recap");
+    assert_eq!(rsegs[4]["kind"], "audio");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "network: downloads a pinned voice anonymously from Hugging Face, hf-mirror and the ModelScope-first fallback"]
+async fn real_voice_download_anonymous_from_hf_mirror_and_both_source_orders() {
+    use plinth_runtime::download::source::SourceOrder;
+    use super::voices;
+    let cases: Vec<(&str, SourceOrder, Vec<&str>, Option<Vec<&str>>, &str)> = vec![
+        ("official-hf", SourceOrder::HuggingFaceOnly, vec!["https://huggingface.co"], None, "huggingface.co"),
+        ("hf-mirror", SourceOrder::HuggingFaceOnly, vec!["https://hf-mirror.com"], None, "hf-mirror.com"),
+        ("huggingface-first", SourceOrder::HuggingFaceFirst, vec!["https://hf-mirror.com", "https://huggingface.co"], None, ""),
+        ("modelscope-first-fallback", SourceOrder::ModelScopeFirst, vec!["https://hf-mirror.com", "https://huggingface.co"], Some(vec!["https://modelscope.cn"]), ""),
+    ];
+    for (name, order, endpoints, ms_endpoints, expect_endpoint) in cases {
+        let d = tempfile::tempdir().unwrap();
+        let app = Arc::new(App::for_test(&d.path().join("profile")));
+        app.ui.lock().unwrap()["notifications"] = json!(false);
+        let lib = d.path().join("library");
+        std::fs::create_dir_all(&lib).unwrap();
+        {
+            let mut s = app.settings.lock().unwrap();
+            s.active_library = Some(lib.clone());
+            s.source_order = order;
+            s.endpoints = endpoints.iter().map(|s| s.to_string()).collect();
+            s.hf_token = None;
+            s.modelscope_token = None;
+            if let Some(ms) = ms_endpoints {
+                s.modelscope_endpoints = ms.iter().map(|s| s.to_string()).collect();
+            }
+        }
+        let handle = real_handle(&app).await;
+        let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let sink = events.clone();
+        use tauri::Listener;
+        handle.listen("task://progress", move |event| {
+            if let Ok(v) = serde_json::from_str::<Value>(event.payload()) {
+                sink.lock().unwrap().push(v);
+            }
+        });
+        let task = format!("voice-download-{name}");
+        let ctl = Arc::new(crate::real::state::TaskCtl::default());
+        let dir = voices::download_voice(app.clone(), handle.clone(), task, ctl, "qingling")
+            .await
+            .unwrap_or_else(|e| panic!("{name}: download failed: {e}"));
+        let preset = voices::find_voice("qingling").unwrap();
+        assert_eq!(voices::check_voice_dir(&dir, preset), voices::VoiceCheck::Ready, "{name}: verified files");
+        assert_eq!(dir, voices::voice_dir(&lib, "qingling"), "{name}: library layout");
+        let evs = events.lock().unwrap().clone();
+        assert!(evs.iter().any(|e| e["kind"] == "live_voice" && e["state"] == "done"), "{name}: no done event: {evs:?}");
+        let seen: Vec<String> = evs.iter().filter_map(|e| e["endpoint"].as_str().map(str::to_string)).collect();
+        println!("{name}: endpoints={seen:?}");
+        if !expect_endpoint.is_empty() {
+            assert!(seen.iter().any(|e| e.contains(expect_endpoint)), "{name}: expected {expect_endpoint} in {seen:?}");
+        }
+    }
 }
