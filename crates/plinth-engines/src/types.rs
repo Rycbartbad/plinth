@@ -2353,8 +2353,12 @@ mod tests {
         t.merge_from(&Tuning::default());
         assert_eq!(t, Tuning { cache_type: Some(CacheType::Q8_0), ..saved });
         // and every field can be replaced
-        t.merge_from(&Tuning { flash_attn: Some(false), batch: Some(1024), threads: Some(6), parallel: Some(2), ram_keep_gib: Some(3), vram_reserve_mib: Some(0), pool_workers: Some(1), prefill: Some(512), conversation_cache_mib: Some(ConversationCache::Mib(2048)), ..Default::default() });
+        t.merge_from(&Tuning { flash_attn: Some(false), batch: Some(1024), threads: Some(6), parallel: Some(2), ram_keep_gib: Some(3), vram_reserve_mib: Some(0), pool_workers: Some(1), prefill: Some(512), conversation_cache_mib: Some(ConversationCache::Mib(2048)), resident_experts: Some(true), resident_budget_gib: Some(10), checkpoint_pool_mib: Some(512), fit_max_tokens: Some(true), spec: Some(0), ..Default::default() });
         assert_eq!((t.flash_attn, t.batch, t.threads, t.parallel, t.ram_keep_gib, t.vram_reserve_mib, t.pool_workers, t.prefill, t.conversation_cache_mib), (Some(false), Some(1024), Some(6), Some(2), Some(3), Some(0), Some(1), Some(512), Some(ConversationCache::Mib(2048))));
+        assert_eq!((t.resident_experts, t.resident_budget_gib, t.checkpoint_pool_mib, t.fit_max_tokens, t.spec), (Some(true), Some(10), Some(512), Some(true), Some(0)));
+        // the new Basalt controls merge like every other field, including explicit false/zero choices
+        t.merge_from(&Tuning { resident_experts: Some(false), fit_max_tokens: Some(false), checkpoint_pool_mib: Some(0), spec: Some(1), ..Default::default() });
+        assert_eq!((t.resident_experts, t.fit_max_tokens, t.checkpoint_pool_mib, t.spec), (Some(false), Some(false), Some(0), Some(1)));
     }
 
     #[test]
