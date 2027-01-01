@@ -105,7 +105,8 @@ pub fn catalog_with(engine: EngineId, strata_native: bool, facts: &Facts) -> Vec
         spec("context", "number", "basics", "params.context", "params.context_why", "none", json!(null), true, &all, &["gguf", "strata", "basalt", "ninfer"], false),
         with_options(
             spec("engine", "enum", "basics", "params.engine", "params.engine_why", "none", json!("llama_cpp"), true, &all, &["gguf", "strata", "basalt", "ninfer"], false),
-            &["llama_cpp", "ninfer", "strata", "polystrata", "basalt"],
+            &["llama_cpp", "ninfer", "strata", "polystrata", "basalt",
+                "basalt_ada", "kvmem"],
         ),
         with_options(
             spec("preset", "enum", "basics", "params.preset", "params.preset_why", "none", json!("balanced"), true, &all, &["gguf", "strata", "basalt", "ninfer"], false),
@@ -115,15 +116,16 @@ pub fn catalog_with(engine: EngineId, strata_native: bool, facts: &Facts) -> Vec
         // ---- memory: what the launch keeps where ----
         spec("gpu_layers", "number", "memory", "params.gpu_layers", "params.gpu_layers_why", "layers", json!(null), true, llama, &["gguf", "strata", "basalt"], false),
         spec("n_cpu_moe", "number", "memory", "params.cpu_moe", "params.cpu_moe_why", "layers", json!(null), true, llama, &["gguf", "strata", "basalt"], false),
-        spec("tuning.vram_reserve_mib", "number", "memory", "params.vram_reserve", "params.vram_reserve_why", "MiB", json!(null), true, &["strata", "polystrata", "llama_cpp"], &["gguf", "strata"], true),
+        spec("tuning.vram_reserve_mib", "number", "memory", "params.vram_reserve", "params.vram_reserve_why", "MiB", json!(null), true, &["strata", "polystrata", "llama_cpp", "kvmem"], &["gguf", "strata"], true),
         spec("tuning.ram_keep_gib", "number", "memory", "params.ram_keep", "params.ram_keep_why", "GiB", json!(null), true, &["strata"], strata_formats, true),
         // ---- speed: makes a launch faster or smaller, never changes what it produces ----
-        with_options(spec("tuning.cache_type", "enum", "speed", "params.cache_type", "params.cache_type_why", "none", json!(null), true, &["llama_cpp", "strata", "polystrata", "basalt"], &["gguf", "strata", "basalt"], false), &["f16", "q8_0", "q4_0"]),
+        with_options(spec("tuning.cache_type", "enum", "speed", "params.cache_type", "params.cache_type_why", "none", json!(null), true, &["llama_cpp", "strata", "polystrata", "basalt",
+                    "basalt_ada", "kvmem",], &["gguf", "strata", "basalt"], false), &["f16", "q8_0", "q4_0"]),
         // Forked for 8 GB / 32 GB Windows machines: Basalt reads these as keys of its generated config.
         // They stay opt-in, so a launch that does not set them writes the upstream config unchanged.
-        spec("tuning.resident_experts", "bool", "memory", "params.resident_experts", "params.resident_experts_why", "none", json!(null), true, &["basalt"], &["basalt"], false),
-        spec("tuning.resident_budget_gib", "number", "memory", "params.resident_budget", "params.resident_budget_why", "GiB", json!(null), true, &["basalt"], &["basalt"], true),
-        spec("tuning.spec", "number", "speed", "params.spec", "params.spec_why", "tokens", json!(null), true, &["basalt"], &["basalt"], true),
+        spec("tuning.resident_experts", "bool", "memory", "params.resident_experts", "params.resident_experts_why", "none", json!(null), true, &["basalt", "basalt_ada"], &["basalt"], false),
+        spec("tuning.resident_budget_gib", "number", "memory", "params.resident_budget", "params.resident_budget_why", "GiB", json!(null), true, &["basalt", "basalt_ada"], &["basalt"], true),
+        spec("tuning.spec", "number", "speed", "params.spec", "params.spec_why", "tokens", json!(null), true, &["basalt", "basalt_ada"], &["basalt"], true),
         // An explicit, on-demand YaRN extension (issue #279). llama.cpp is the one engine whose flags Plinth has read;
         // the others are not offered here and a saved value for them is a plan warning, never a silent second scaling.
         spec("tuning.yarn_target", "number", "speed", "params.yarn_target", "params.yarn_target_why", "tokens", json!(null), true, &["llama_cpp"], &["gguf"], true),
@@ -132,13 +134,13 @@ pub fn catalog_with(engine: EngineId, strata_native: bool, facts: &Facts) -> Vec
         spec("tuning.threads", "number", "speed", "params.threads", "params.threads_why", "threads", json!(null), true, &["llama_cpp", "strata", "polystrata"], &["gguf", "strata"], false),
         // The request-slot count of one instance: llama.cpp takes `-np`, Basalt takes `max-running` in its generated
         // config (issue #362). The other engines keep their own concurrency settings, so the value is not offered there.
-        spec("tuning.parallel", "number", "speed", "params.parallel", "params.parallel_why", "requests", json!(null), true, &["llama_cpp", "basalt", "ninfer"], &["gguf", "strata", "basalt", "ninfer"], true),
+        spec("tuning.parallel", "number", "speed", "params.parallel", "params.parallel_why", "requests", json!(null), true, &["llama_cpp", "basalt", "basalt_ada", "ninfer"], &["gguf", "strata", "basalt", "ninfer"], true),
         with_options(spec("tuning.drafting", "enum", "speed", "params.drafting", "params.drafting_why", "none", json!(null), true, &["llama_cpp", "polystrata", "ninfer"], &["gguf", "strata", "ninfer"], false), &["auto", "mtp", "off"]),
         spec("tuning.devices", "cards", "speed", "params.devices", "params.devices_why", "none", json!(null), true, &all, &["gguf", "strata", "basalt", "ninfer"], false),
         spec("tuning.projector_on_cpu", "bool", "advanced", "params.projector_on_cpu", "params.projector_on_cpu_why", "none", json!(null), true, llama, &["gguf", "strata", "basalt"], false),
         with_options(spec("tuning.conversation_cache_mib", "number", "advanced", "params.conversation_cache", "params.conversation_cache_why", "MiB", json!(null), true, &["strata", "polystrata"], &["gguf", "strata"], false), &["auto"]),
-        spec("tuning.checkpoint_pool_mib", "number", "advanced", "params.checkpoint_pool", "params.checkpoint_pool_why", "MiB", json!(null), true, &["basalt"], &["basalt"], true),
-        spec("tuning.fit_max_tokens", "bool", "advanced", "params.fit_max_tokens", "params.fit_max_tokens_why", "none", json!(null), true, &["basalt"], &["basalt"], true),
+        spec("tuning.checkpoint_pool_mib", "number", "advanced", "params.checkpoint_pool", "params.checkpoint_pool_why", "MiB", json!(null), true, &["basalt", "basalt_ada"], &["basalt"], true),
+        spec("tuning.fit_max_tokens", "bool", "advanced", "params.fit_max_tokens", "params.fit_max_tokens_why", "none", json!(null), true, &["basalt", "basalt_ada"], &["basalt"], true),
         // Issue #377: the Strata GGUF route's own two options. `--mmap-experts` has been passed on every start until now, so it
         // is a memory choice here (mapped, or every expert loaded into RAM); the external picture reader's device and its
         // per-picture image limit are the advanced reader choices. The native pack route reads pictures inside the engine and
@@ -147,7 +149,7 @@ pub fn catalog_with(engine: EngineId, strata_native: bool, facts: &Facts) -> Vec
         spec("tuning.vision_gpu", "bool", "advanced", "params.vision_device", "params.vision_device_why", "none", json!(null), true, &["strata"], &["gguf"], false),
         spec("tuning.vision_max_tokens", "number", "advanced", "params.vision_tokens", "params.vision_tokens_why", "tokens", json!(null), true, &["strata"], &["gguf"], false),
         spec("tuning.pool_workers", "number", "advanced", "params.pool_workers", "params.pool_workers_why", "workers", json!(null), true, &["strata"], strata_formats, false),
-        spec("tuning.prefill", "number", "advanced", "params.prefill", "params.prefill_why", "tokens", json!(null), true, &["strata", "ninfer"], &["gguf", "strata", "ninfer"], false),
+        spec("tuning.prefill", "number", "advanced", "params.prefill", "params.prefill_why", "tokens", json!(null), true, &["strata", "ninfer", "kvmem"], &["gguf", "strata", "ninfer"], false),
         with_options(spec("extra_args", "raw", "advanced", "params.extra_args", "params.extra_args_why", "none", json!([]), true, &all, &["gguf", "strata", "basalt", "ninfer"], false), &[]),
         // A review-only switch: embeddings are a launch mode, but the editor leaves it to the prepare flow.
         with_options(spec("embedding", "bool", "advanced", "params.embedding", "params.embedding_why", "none", json!(false), true, llama, &["gguf", "strata", "basalt"], false), &[]),
@@ -162,7 +164,7 @@ pub fn catalog_with(engine: EngineId, strata_native: bool, facts: &Facts) -> Vec
     // The request-slot count is one instance's concurrency on every engine, but Basalt takes it in its generated config
     // (`max-running`; `parallel` on v0.6.2) and gives every slot a whole conversation from its KV pool. The llama.cpp
     // sentence ("the context is shared between them") would describe another engine, so Basalt gets its own.
-    if engine == EngineId::Basalt {
+    if engine.is_basalt_family() {
         if let Some(p) = v.iter_mut().find(|p| p.key == "tuning.parallel") {
             p.description = "params.parallel_why_basalt";
         }
@@ -213,7 +215,7 @@ fn ninfer_specs(facts: &Facts) -> Vec<ParamSpec> {
     }
     v.extend([
         spec("tuning.ninfer_default_max_tokens", "number", "speed", "params.ninfer_default_max_tokens", "params.ninfer_default_max_tokens_why", "tokens", json!(null), true, &["ninfer"], &["ninfer"], false),
-        with_options(spec("tuning.ninfer_reasoning_effort", "enum", "speed", "params.ninfer_reasoning_effort", "params.ninfer_reasoning_effort_why", "none", json!("none"), true, &["ninfer"], &["ninfer"], false), &["none", "minimal", "low", "medium", "high", "xhigh", "max"]),
+        with_options(spec("tuning.ninfer_reasoning_effort", "enum", "speed", "params.ninfer_reasoning_effort", "params.ninfer_reasoning_effort_why", "none", json!(null), true, &["ninfer"], &["ninfer"], false), &["none", "minimal", "low", "medium", "high", "xhigh", "max"]),
         spec("tuning.ninfer_thinking_budget", "number", "advanced", "params.ninfer_thinking_budget", "params.ninfer_thinking_budget_why", "tokens", json!(null), true, &["ninfer"], &["ninfer"], true),
         spec("tuning.ninfer_temperature", "number", "speed", "params.ninfer_temperature", "params.ninfer_temperature_why", "none", json!(null), true, &["ninfer"], &["ninfer"], true),
         spec("tuning.ninfer_top_p", "number", "speed", "params.ninfer_top_p", "params.ninfer_top_p_why", "none", json!(null), true, &["ninfer"], &["ninfer"], true),
@@ -330,9 +332,9 @@ fn annotate(v: &mut [ParamSpec], engine: EngineId, strata_native: bool) {
         let engine_ok = p.engines.contains(&engine.as_str()) && tuning_ok;
         let format_ok = match engine {
             EngineId::Strata => p.formats.contains(&(if strata_native { "strata" } else { "gguf" })),
-            EngineId::Basalt => p.formats.contains(&"basalt"),
+            EngineId::Basalt | EngineId::BasaltAda => p.formats.contains(&"basalt"),
             // `.gguf` is what llama.cpp and PolyStrata launch
-            EngineId::LlamaCpp | EngineId::Polystrata => p.formats.contains(&"gguf"),
+            EngineId::LlamaCpp | EngineId::Polystrata | EngineId::Kvmem => p.formats.contains(&"gguf"),
             // NInfer launches native `.ninfer` packs; its catalog and presets live below.
             EngineId::Ninfer => p.formats.contains(&"ninfer"),
         };
@@ -377,7 +379,7 @@ pub fn facts_for_unresolved(engine: EngineId, model: Option<&crate::types::Model
 
 pub fn facts_for(engine: EngineId, lib: &crate::library::Library, model: Option<&crate::types::ModelFiles>, build: Option<&crate::types::BuildRef>) -> Facts {
     match (engine, model) {
-        (EngineId::Basalt, Some(m)) => crate::basalt::kv_facts_of(lib, m),
+        (EngineId::Basalt | EngineId::BasaltAda, Some(m)) => crate::basalt::kv_facts_of_engine(lib, m, engine),
         (EngineId::Ninfer, m) => {
             // Explicit choices and active.json are followed exactly; a miss is unknown capabilities,
             // never a silent fallback to another installed build.

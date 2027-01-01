@@ -1,5 +1,5 @@
 // Studio: the current model and engine, start/stop, API address, memory, savings, things that need attention.
-import { $, esc, ico, toast, bad, go, fmtGb, gb, redrawKeepFocus, hint, isPlainSlow, ENGINE_NAME, errorBlock, applyVars, fmtTps, setVar } from '../util.js';
+import { $, esc, ico, toast, bad, go, fmtGb, gb, redrawKeepFocus, hint, isPlainSlow, ENGINE_NAME, errorBlock, applyVars, fmtTps, setVar, msgHtml, tabBar } from '../util.js';
 import { S, selectedCard, librarySelection, fileOf, setCurrent, notify, currentSavePending, currentSavingMessage, sameSelection, buildKeyOf } from '../store.js';
 import { legacyBanner } from './settings.js';
 import { api } from '../api.js';
@@ -11,6 +11,7 @@ import { t, th, ta, raw, msgText } from '../i18n.js';
 import { runActive } from '../downloadbadge.js';
 import { phaseOf } from '../downloadphase.js';
 import { phaseText } from './downloads.js';
+import { flowStripHtml, flowTarget } from '../flowstrip.js';
 
 const el = () => $('[data-view=workspace]');
 let lastHead = '', lastState = '';
@@ -25,7 +26,7 @@ function head() {
   const eng = ENGINE_NAME[i.state !== 'stopped' ? i.engine : cur?.engine] || '';
   const retry = stopRetry(i);
   if (retry) return { state: 'error', eyebrow: t('studio.error', { eng }), title: t('studio.stop_failed'), main: ['stop', t('studio.retry_stop')], err: true, retry };
-  if (i.state === 'running' && S.gateway?.listening === false) return { state: 'running', eyebrow: t('app.service_not_connected'), title: i.name || i.repo, main: ['settings', t('studio.open_settings')], to: 'settings' };
+  if (i.state === 'running' && S.gateway?.listening === false) return { state: 'running', eyebrow: t('app.service_not_connected'), title: i.name || i.repo, main: ['settings', t('studio.open_settings')], to: 'settings/network' };
   if (i.state === 'running') return { state: 'running', eyebrow: t('studio.running', { eng }), title: i.name || i.repo, main: ['chat', t('studio.chat_now')], to: 'chat' };
   if (i.state === 'starting') return { state: 'starting', eyebrow: t('studio.starting', { eng }), title: i.name || i.repo, main: ['download', t('studio.view_downloads')], busy: true, to: 'downloads' };
   if (i.state === 'stopping') return { state: 'stopping', eyebrow: t('studio.stopping', { eng }), title: t('common.stopping'), main: ['loader', t('studio.stopping_2')], busy: true };
@@ -39,7 +40,7 @@ function head() {
     return { state: 'transfer', eyebrow: t(failed), title: S.run.plan.name || cur.repo, main: ['download', t('studio.view_downloads')], to: 'downloads' };
   }
   if (!cur) return { state: 'empty', title: t('studio.first_chat'), eyebrow: S.library.length ? t('assets.model_library') : t('studio.no_model_yet'), main: S.library.length ? ['assets', t('studio.see_downloaded')] : ['discover', t('studio.find_fit')], to: S.library.length ? 'models/downloaded' : 'models/find' };
-  if (S.gateway?.listening === false && haveFiles(cur)) return { state: 'stopped', eyebrow: t('app.service_not_connected'), title: c?.name || cur.repo, main: ['settings', t('studio.open_settings')], to: 'settings' };
+  if (S.gateway?.listening === false && haveFiles(cur)) return { state: 'stopped', eyebrow: t('app.service_not_connected'), title: c?.name || cur.repo, main: ['settings', t('studio.open_settings')], to: 'settings/network' };
   if (!haveFiles(cur)) return { state: 'stopped', eyebrow: t('studio.not_downloaded', { eng }), title: c?.name || cur.repo, main: ['prepare', t('common.prepare_and_start')] };
   return { state: 'stopped', eyebrow: t('studio.ready', { eng }), title: c?.name || cur.repo, main: ['start', t('studio.start_model')] };
 }
@@ -162,28 +163,6 @@ function rememberRun(i) {
   recent.length = Math.min(recent.length, 3);
 }
 
-function nextSteps(h, url) {
-  const steps = [];
-  const link = (to, label) => `<button class="btn btn-ghost sm" data-action="goto" data-to="${to}">${label}</button>`;
-  if (h.to === 'chat') {
-    steps.push([t('studio.ask'), t('studio.ask_hint'), link('chat', t('common.chat'))]);
-    if (url) steps.push([t('studio.connect'), t('studio.connect_hint'), `<button class="btn btn-ghost sm" data-action="copy" data-copy="${esc(url)}">${t('common.copy_address')}</button>`]);
-  } else if (h.state === 'transfer' || h.busy) {
-    steps.push([t('studio.view_downloads'), t('downloads.active_hint'), link('downloads', t('common.downloads'))]);
-  } else if (h.err || h.to === 'settings') {
-    steps.push([t('studio.view_logs'), t('studio.review_hint'), link('monitor/logs', t('studio.view_logs'))]);
-  } else if (h.state === 'empty') {
-    steps.push([t('studio.find_fit'), t('studio.find_hint'), link('models/find', t('nav.find_models'))]);
-  } else {
-    steps.push([t('assets.launch_params'), t('studio.params_hint'), link('prepare/config', t('assets.launch_params'))]);
-  }
-  if (h.to !== 'chat') steps.push([t('common.models'), t('studio.local_hint'), link('models/downloaded', t('studio.see_downloaded'))]);
-  steps.push([t('studio.monitor'), t('studio.monitor_hint'), link('monitor', t('common.monitor'))]);
-  return `<section class="card next-card"><h2 class="t-card">${t('studio.next')}</h2>
-    ${steps.map(([name, note, action], n) => `<div class="next-step"><b>${n + 1}</b><div><strong>${name}</strong><p class="t-meta">${note}</p></div>${action}</div>`).join('')}
-  </section>`;
-}
-
 export function render() {
   const h = head(), i = S.instance, cur = S.current, c = selectedCard(cur), f = c && fileOf(c, cur.file);
   const on = i.state === 'running', transfer = h.state === 'transfer';
@@ -197,7 +176,7 @@ export function render() {
   const attention = [];
   const local = haveFiles(cur);
   const runtimeWarning = on && i.runtime_warning
-    ? `<div class="notice caution studio-runtime-warning" role="status">${ico('warning')}<div class="grow"><p class="t-item">${esc(t('studio.runtime_notice'))}</p><p class="t-meta">${esc(msgText(i.runtime_warning))}</p></div></div>`
+    ? `<div class="notice caution studio-runtime-warning" role="status">${ico('warning')}<div class="grow"><p class="t-item">${esc(t('studio.runtime_notice'))}</p><p class="t-meta">${msgHtml(i.runtime_warning)}</p></div></div>`
     : '';
   const check = h.err ? i.message || { code: 'start_failed' } : h.state === 'stopped' && local
     ? beforeLaunch(S.gateway, S.engines.find((e) => e.id === cur.engine), verdict) : null;
@@ -217,7 +196,7 @@ export function render() {
   // A failed start offers the next engine of the order ([`plinth_engines::recommend`], one button, never automatic): the Studio shows
   // it before the logs line, so the way forward is the first thing seen.
   if (h.err && !h.retry && i.fallback && i.engine === cur?.engine) attention.push({ what: th('studio.try_engine_offer', { engine: i.fallback.name }), why: msgText(i.fallback.reason), next: [{ label: t('studio.try_engine', { engine: i.fallback.name }), action: 'start-fallback' }] });
-  if (S.gateway?.listening === false && h.state !== 'empty' && (!blocking || blocking.code !== S.gateway.error?.code)) attention.push({ what: t('studio.the_unified_api_isnt_open'), why: msgText(S.gateway.error) || t('studio.the_port_may_be_in'), next: [{ label: t('studio.open_settings'), action: 'open-settings' }] });
+  if (S.gateway?.listening === false && h.state !== 'empty' && (!blocking || blocking.code !== S.gateway.error?.code)) attention.push({ what: t('studio.the_unified_api_isnt_open'), why: msgText(S.gateway.error) || t('studio.the_port_may_be_in'), next: [{ label: t('studio.open_settings'), action: 'open-port' }] });
   // Only a plain "slower" verdict is worth a line here. A backend that labels a slow one (`level_label`: unverified,
   // e.g. the architecture list does not name it, there is no estimate, or it is an embedding model) has already said
   // what it means: repeating it as "this combination will be slower" would be a second, wrong sentence.
@@ -230,8 +209,8 @@ export function render() {
     <div><div class="page-title-row"><h1 class="t-display" id="h-workspace" tabindex="-1">${t('common.studio')}</h1>
       ${on ? `<span class="badge sage plain">${t('downloads.server_running')}</span>` : ''}</div>
       <p class="t-meta">${t('studio.intro')}</p></div>
-    <button id="ws-manage" class="btn btn-ghost sm" data-action="goto" data-to="instances">${ico('tuning', true)}${t('common.instances')}</button>
   </div>
+  ${tabBar('workspace')}
   <div class="studio-grid">
     <section class="slab" id="slab" data-state="${h.state}" aria-label="${ta('studio.current_model_and_engine')}">
       <svg class="emblem" viewBox="88 88 336 336" aria-hidden="true"><path class="e1" fill-rule="evenodd" d="M158 96H254A100 100 0 0 1 254 296H222V352H158Z M222 156H254A40 40 0 0 1 254 236H222Z"/><rect class="e2" x="112" y="360" width="288" height="56" rx="16"/></svg>
@@ -253,7 +232,7 @@ export function render() {
         ${transfer && h.to === 'prepare' ? `<button id="ws-downloads" class="btn btn-slab-ghost" data-action="goto" data-to="downloads">${t('studio.view_downloads')}</button>` : ''}
       </div>
     </section>
-    ${nextSteps(h, url)}
+    ${flowStripHtml(S)}
   </div>
   ${url ? `<div class="api-pill">
     ${ico('api')}
@@ -287,6 +266,19 @@ export function render() {
 }
 
 export const actions = {
+  // The four-step strip (issue #770) only navigates: it never starts, stops or downloads anything, so a running
+  // instance is never touched by it. With everything ready its Start step lands here and points at the slab's own
+  // Start button instead of navigating.
+  'flow-step'(btn) {
+    const target = flowTarget(btn.dataset.step, S);
+    if (!target) return;
+    if (target === 'workspace') {
+      const main = $('#slab-main');
+      if (main) { main.scrollIntoView({ block: 'nearest', behavior: 'instant' }); main.focus({ preventScroll: true }); }
+      return;
+    }
+    go(target);
+  },
   'ws-recent'(b) {
     const row = S.library.find(l => l.repo === b.dataset.repo && l.files.some(f => f.name === b.dataset.file));
     if (!row) { toast(t('studio.unavailable'), 'info'); return; }

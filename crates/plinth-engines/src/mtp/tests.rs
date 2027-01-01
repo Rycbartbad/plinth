@@ -505,6 +505,14 @@ fn a_truncated_journal_is_left_alone() {
 #[test]
 fn with_an_empty_table_an_unknown_journal_is_reported_and_never_replayed() {
     let f = fx();
+    // Keep this fixture's lock files inside its own temporary library instead of relying on a shared test
+    // lock folder. A lock file is named from the model's identity (device + inode on Linux); in the old
+    // process-wide throwaway folder, Linux could hand a deleted temp file's inode to this fixture's model
+    // while another test still held that lock name, so recovery refused the untouched fixture with "is in
+    // use: a start is loading or running it" although no start existed. Per-thread hook folders isolate
+    // parallel tests; scoping this fixture to its own folder makes this test independent of that hook and
+    // removes the folder with the temp library.
+    plinth_runtime::filelock::test_hooks::use_lock_dir_on_this_thread(f._dir.path().join("locks"));
     let (patch, _) = write_valid_journal(&f);
     patch_one_range(&patch, &f.path);
     let patched = std::fs::read(&f.path).unwrap();
@@ -1178,4 +1186,141 @@ fn a_lock_taken_while_the_path_is_replaced_locks_the_file_the_path_names_now() {
     // the retry let go of the old identity: its other name can be locked, and the new file's lock was released with the guard
     assert!(maintenance_lock(&old_link).is_ok(), "the old identity is not held any more");
     assert!(maintenance_lock(&f.path).is_ok());
+}
+
+#[test]
+fn a_preexisting_mtp_new_file_and_directory_are_preserved_by_safe_upgrade() {
+    for as_dir in [false, true] {
+        let f = fx();
+        let user = temp_path(&f.path);
+        if as_dir {
+            std::fs::create_dir(&user).unwrap();
+            std::fs::write(user.join("keep.txt"), b"user mtp dir").unwrap();
+        } else {
+            std::fs::write(&user, b"user mtp temp file").unwrap();
+        }
+        let d = FakeDownloader { body: f.patch.clone(), budget: None };
+        let out = upgrade_in(f.tiers, &f.lib, &f.path, Mode::Safe, None, &d, &NoProgress).unwrap();
+        assert_eq!(out.mode, Mode::Safe);
+        assert_eq!(std::fs::read(&f.path).unwrap(), f.dst, "the model is upgraded through an owned temp");
+        if as_dir {
+            assert_eq!(std::fs::read(user.join("keep.txt")).unwrap(), b"user mtp dir", "preexisting .mtp-new directory untouched");
+        } else {
+            assert_eq!(std::fs::read(&user).unwrap(), b"user mtp temp file", "preexisting .mtp-new file untouched");
+        }
+    }
+}
+
+#[test]
+fn failed_or_cancelled_safe_upgrade_preserves_a_preexisting_mtp_new_file() {
+    // Wrong output hash after writing: apply fails.
+    {
+        let f = fx();
+        let user = temp_path(&f.path);
+        std::fs::write(&user, b"user mtp temp file").unwrap();
+        let mut bad = f.dst.clone();
+        bad[1000] ^= 0xff;
+        let patch = patch_with(&f.src, &bad, &SPANS, Some(f.tier.new_sha256));
+        let d = FakeDownloader { body: patch, budget: None };
+        let e = upgrade_in(f.tiers, &f.lib, &f.path, Mode::Safe, None, &d, &NoProgress).unwrap_err();
+        assert!(matches!(e, Error::HashMismatch { .. }), "{e}");
+        assert_eq!(std::fs::read(&f.path).unwrap(), f.src);
+        assert_eq!(std::fs::read(&user).unwrap(), b"user mtp temp file", "apply failure kept the user's .mtp-new");
+    }
+    // Cancellation during the safe apply.
+    {
+        let f = fx();
+        let user = temp_path(&f.path);
+        std::fs::write(&user, b"user mtp temp file").unwrap();
+        let d = FakeDownloader { body: f.patch.clone(), budget: None };
+        let sink = CancelOn::new("Applying");
+        let e = upgrade_in(f.tiers, &f.lib, &f.path, Mode::Safe, None, &d, &sink).unwrap_err();
+        assert!(matches!(e, Error::Cancelled), "{e}");
+        assert_eq!(std::fs::read(&f.path).unwrap(), f.src);
+        assert_eq!(std::fs::read(&user).unwrap(), b"user mtp temp file", "cancelled apply kept the user's .mtp-new");
+    }
+    // Budget failure before the output can be written.
+    {
+        let f = fx();
+        let user = temp_path(&f.path);
+        std::fs::write(&user, b"user mtp temp file").unwrap();
+        let budget = Budget::new(f.lib.root(), f.patch.len() as u64);
+        let d = FakeDownloader { body: f.patch.clone(), budget: Some(budget.clone()) };
+        let e = upgrade_in(f.tiers, &f.lib, &f.path, Mode::Safe, Some(budget), &d, &NoProgress).unwrap_err();
+        assert!(matches!(e, Error::Budget(_)), "{e}");
+        assert_eq!(std::fs::read(&f.path).unwrap(), f.src);
+        assert_eq!(std::fs::read(&user).unwrap(), b"user mtp temp file", "budget failure kept the user's .mtp-new");
+    }
+}
+
+#[test]
+fn safe_upgrade_reclaims_owned_abandoned_mtp_stage_and_keeps_foreign_entries() {
+    let f = fx();
+    let parent = f.path.parent().unwrap();
+    let legacy = temp_path(&f.path);
+    std::fs::write(&legacy, b"legacy user mtp new").unwrap();
+    let abandoned = parent.join(".plinth-staging-mtp-safe-1-abc-0");
+    std::fs::create_dir(&abandoned).unwrap();
+    let staged = abandoned.join("new-model.bin");
+    std::fs::write(&staged, vec![5u8; 128]).unwrap();
+    let owner = parent.join(".plinth-staging-mtp-safe-1-abc-0.owner");
+    std::fs::write(&owner, b"plinth-mtp-safe-staging-v1\n").unwrap();
+    let unowned = parent.join(".plinth-staging-mtp-safe-unowned");
+    std::fs::create_dir(&unowned).unwrap();
+    std::fs::write(unowned.join("note.txt"), b"not ours").unwrap();
+    let budget = Budget::new(f.lib.root(), 1 << 30);
+    {
+        let t = budget.begin("abandoned mtp output", 128).unwrap();
+        t.wrote(128).unwrap();
+        t.charge_path(&staged, 128).unwrap();
+        t.finish().unwrap();
+    }
+    let d = FakeDownloader { body: f.patch.clone(), budget: Some(budget.clone()) };
+    let out = upgrade_in(f.tiers, &f.lib, &f.path, Mode::Safe, Some(budget.clone()), &d, &NoProgress).unwrap();
+    assert_eq!(out.mode, Mode::Safe);
+    assert_eq!(std::fs::read(&f.path).unwrap(), f.dst);
+    assert!(!abandoned.exists() && !owner.exists(), "owned abandoned MTP stage and sidecar reclaimed");
+    assert_eq!(std::fs::read(&legacy).unwrap(), b"legacy user mtp new", "legacy .mtp-new untouched");
+    assert_eq!(std::fs::read(unowned.join("note.txt")).unwrap(), b"not ours", "unowned similar directory untouched");
+    assert_eq!(budget.used().unwrap(), f.tier.size, "the abandoned stage's charge was returned; only the new model stays counted");
+}
+
+#[test]
+fn abandoned_mtp_stage_cleanup_skips_a_live_owner_lock_and_reclaims_after_release() {
+    let t = tempfile::tempdir().unwrap();
+    let parent = t.path();
+    let active = parent.join(".plinth-staging-mtp-safe-1-abc-0");
+    std::fs::create_dir(&active).unwrap();
+    std::fs::write(active.join("new-model.bin"), vec![3u8; 64]).unwrap();
+    let owner = parent.join(".plinth-staging-mtp-safe-1-abc-0.owner");
+    std::fs::write(&owner, b"plinth-mtp-safe-staging-v1\n").unwrap();
+    let held = OpenOptions::new().read(true).write(true).open(&owner).unwrap();
+    held.try_lock().unwrap();
+    cleanup_abandoned_mtp_stages(parent, None);
+    assert!(active.exists() && owner.exists(), "a live locked owned stage is left alone");
+    drop(held);
+    cleanup_abandoned_mtp_stages(parent, None);
+    assert!(!active.exists() && !owner.exists(), "the released owned stage is reclaimed on the next sweep");
+}
+
+#[test]
+fn safe_upgrade_leaves_no_private_mtp_stage_or_sidecar_beside_the_model() {
+    let f = fx();
+    let parent = f.path.parent().unwrap().to_path_buf();
+    let d = FakeDownloader { body: f.patch.clone(), budget: None };
+    let sink = CancelOn::new("Applying");
+    let e = upgrade_in(f.tiers, &f.lib, &f.path, Mode::Safe, None, &d, &sink).unwrap_err();
+    assert!(matches!(e, Error::Cancelled), "{e}");
+    let leftovers: Vec<String> = std::fs::read_dir(&parent).unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(".plinth-staging-mtp-safe-"))
+        .collect();
+    assert!(leftovers.is_empty(), "cancelled safe upgrade cleaned its private stage and sidecar: {leftovers:?}");
+    let d = FakeDownloader { body: f.patch.clone(), budget: None };
+    upgrade_in(f.tiers, &f.lib, &f.path, Mode::Safe, None, &d, &NoProgress).unwrap();
+    let leftovers: Vec<String> = std::fs::read_dir(&parent).unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(".plinth-staging-mtp-safe-"))
+        .collect();
+    assert!(leftovers.is_empty(), "successful safe upgrade cleaned its private stage and sidecar: {leftovers:?}");
 }

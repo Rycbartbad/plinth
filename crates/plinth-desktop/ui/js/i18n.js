@@ -196,6 +196,11 @@ function fmt(key, params, html) {
     const [fallback, l] = lookup('msg.instance_alias_conflict.incomplete');
     if (fallback !== null) return render(fallback, p, { english: l.startsWith('en'), html });
   }
+  // the backend's own words stay for the log and the details; the sentence says which value is wrong, and no path
+  if (key === 'msg.params_file_invalid') {
+    const why = paramsRule(p.detail);
+    return why ? fmt('params.file_invalid', { why }, html) : fmt('params.file_unusable', {}, html);
+  }
   const [tpl, l] = lookup(key);
   if (tpl === null) return key;
   return render(tpl, p, { english: l.startsWith('en'), html });
@@ -213,8 +218,21 @@ export class Lz {
   [Symbol.toPrimitive]() { return this.toString(); }
 }
 export const lz = (key, params) => new Lz(key, params);
+/** Joins translated sentences: a part that already ends in punctuation gets only the space English needs; Chinese strings carry no full stop, so they get the separator. */
+export const sentences = (...parts) => parts.filter(Boolean).reduce((a, b) => `${a}${/[.!?。！？…；：:]\s*$/.test(a) ? (isEn() ? ' ' : '') : t('sep.sentence')}${b}`);
 
 /* ---------- messages from the backend ---------- */
+
+/** The values of a launch file a person is likely to have changed, by their names in it. */
+const FILE_VALUES = { context: 'params.context', threads: 'params.threads', batch: 'params.batch', parallel: 'params.parallel', prefill: 'params.prefill', yarn_target: 'params.yarn_target', vram_reserve_mib: 'params.vram_reserve', ram_keep_gib: 'params.ram_keep', conversation_cache_mib: 'params.conversation_cache' };
+/** What is wrong in a launch file, in the language of the page, or null when the words of the backend (launchfile.rs, `Tuning::validate`) are
+ *  none of the usual ones. tools/test-launch-check.mjs holds the two together. */
+export function paramsRule(detail) {
+  const text = String(detail ?? ''), range = /(?:^|: )(\w+) must be between (-?[\d.]+) and (-?\d+(?:\.\d+)?)/.exec(text);
+  if (range && FILE_VALUES[range[1]]) return t('params.rule_range', { name: t(FILE_VALUES[range[1]]), low: range[2], high: range[3] });
+  const engine = /launch file starts (.+?); this start uses (.+?)\. /.exec(text);
+  return engine ? t('params.rule_engine', { own: engine[1], other: engine[2] }) : null;
+}
 /**
  * { code, params } from the backend. A `Text` code has `msg.<code>`; a what-and-why code has `.what` and `.why`,
  * joined the way the language writes two sentences.
@@ -230,6 +248,12 @@ export function msgText(m) {
   if (!what && !why) return code || '';
   if (!why) return what;
   return what.replace(/[。.]$/, '') + t('sep.sentence') + why;
+}
+/** A short line for a long backend message (`short.msg.<code>`): what is wrong and the next step. '' when the message is short enough to show as it is. */
+export function msgBrief(m) {
+  if (!m?.code) return '';
+  const k = [`short.msg.${m.code}.why`, `short.msg.${m.code}`].find((key) => lookup(key)[0] !== null);
+  return k ? t(k, m.params) : '';
 }
 /** The two parts of a what-and-why message, for a block with a title and a second line. */
 export function msgParts(m) {

@@ -20,6 +20,9 @@
 //!   signed feed (`q4_lite`, `hy4`, `inkling2`, `ling32`, `dsv41`).
 //! * PolyStrata — `README.md` "It runs fourteen models" and each family's page under `docs/models/`.
 //! * Basalt — `README.md` "Models" table and `docs/building.md#building-only-some-models` (`-DBASALT_MODELS` ids).
+//!   Official release archives from v0.12.0 leave `qwen35moe` out (the model is deprecated and opt-in with
+//!   `-DBASALT_MODELS=qwen35moe`), so that row does not list Basalt; a locally built binary that includes it is still
+//!   offered by the adapter's own probe (unlisted, not blocked).
 //! * llama.cpp — `crates/plinth-hub/data/llama-archs.json`, generated from `llama-arch.cpp` at the pinned release.
 //!
 //! An architecture no row names is [`llama.cpp`](EngineId::LlamaCpp) only, which is what the table has always meant:
@@ -45,37 +48,44 @@ pub const FAMILIES: &[Family] = &[
     Family {
         arch: "qwen4exp",
         label: "Qwen4-35B-A3B, Qwen3.8-Flash-Next",
-        engines: &[EngineId::Strata, EngineId::Polystrata, EngineId::Basalt, EngineId::LlamaCpp],
+        engines: &[EngineId::Strata, EngineId::Polystrata, EngineId::Basalt, EngineId::BasaltAda,
+            EngineId::LlamaCpp],
     },
     Family {
         arch: "qwen35moe",
         label: "Qwen3.6-35B-A3B, Ornith 1.5, Tiel Coder, MiniCPM-V 4.7",
-        engines: &[EngineId::Strata, EngineId::Polystrata, EngineId::Basalt, EngineId::LlamaCpp],
+        // Official Basalt v0.12.0+ release archives omit Qwen3.6-35B-A3B; a build made with `-DBASALT_MODELS=qwen35moe`
+        // is still offered by the adapter (with the unlisted reason), never blocked.
+        engines: &[EngineId::Strata, EngineId::Polystrata, EngineId::BasaltAda,
+            EngineId::LlamaCpp,],
     },
     Family {
         arch: "hy_v4_flash",
         label: "Hy4-Flash",
-        engines: &[EngineId::Strata, EngineId::Polystrata, EngineId::Basalt, EngineId::LlamaCpp],
+        engines: &[EngineId::Strata, EngineId::Polystrata, EngineId::Basalt, EngineId::BasaltAda,
+            EngineId::LlamaCpp],
     },
     Family {
         arch: "inkling2",
         label: "Inkling 2 Mini",
-        engines: &[EngineId::Strata, EngineId::Polystrata, EngineId::Basalt, EngineId::LlamaCpp],
+        engines: &[EngineId::Strata, EngineId::Polystrata, EngineId::Basalt, EngineId::BasaltAda,
+            EngineId::LlamaCpp],
     },
     Family {
         arch: "gemma4",
         label: "Gemma 4",
-        engines: &[EngineId::Polystrata, EngineId::Basalt, EngineId::LlamaCpp],
+        engines: &[EngineId::Polystrata, EngineId::Basalt, EngineId::BasaltAda,
+            EngineId::LlamaCpp,],
     },
     Family {
         arch: "glm5-next",
         label: "GLM-5.3-Flash",
-        engines: &[EngineId::Basalt, EngineId::LlamaCpp],
+        engines: &[EngineId::Basalt, EngineId::BasaltAda, EngineId::LlamaCpp],
     },
     Family {
         arch: "deepseek41",
         label: "DeepSeek-V4.1-Flash",
-        engines: &[EngineId::Basalt, EngineId::LlamaCpp],
+        engines: &[EngineId::Basalt, EngineId::BasaltAda, EngineId::LlamaCpp],
     },
     Family {
         arch: "lfm2moe",
@@ -100,12 +110,12 @@ pub const FAMILIES: &[Family] = &[
     Family {
         arch: "qwen35",
         label: "Qwen3.8-27B",
-        engines: &[EngineId::Basalt, EngineId::LlamaCpp],
+        engines: &[EngineId::Basalt, EngineId::BasaltAda, EngineId::LlamaCpp],
     },
     Family {
         arch: "ernie4_5-moe",
         label: "ERNIE-5.5-Flash",
-        engines: &[EngineId::Basalt, EngineId::LlamaCpp],
+        engines: &[EngineId::Basalt, EngineId::BasaltAda, EngineId::LlamaCpp],
     },
 ];
 
@@ -170,6 +180,8 @@ mod tests {
         assert!(!reads(EngineId::Polystrata, "deepseek41"));
         // a Hy4-Flash pack is a Strata shape, and PolyStrata ships one too
         assert!(reads(EngineId::Strata, "hy_v4_flash") && reads(EngineId::Polystrata, "hy_v4_flash"));
+        // Basalt's official release archives from v0.12.0 no longer ship qwen35moe (a user-built binary may still run it)
+        assert!(!reads(EngineId::Basalt, "qwen35moe"));
     }
 
     #[test]

@@ -1,9 +1,9 @@
 // Prepare: check, download or reuse, convert, launch. Also exports the run view the tutorial reuses.
-import { $, esc, ico, toast, bad, go, fmtGb, fmtRate, fmtEta, gb, verdictBadge, hint, errorBlock, applyVars, patchBar, patchText, confirmBig, confirmDialog, copyText, ENGINE_NAME, quantLabel, mediaLabel, driveLetter, appControlNotice } from '../util.js';
+import { $, esc, ico, toast, bad, go, fmtGb, fmtRate, fmtEta, gb, verdictBadge, hint, errorBlock, applyVars, patchBar, patchText, confirmBig, confirmDialog, copyText, ENGINE_NAME, quantLabel, mediaLabel, driveLetter, appControlNotice, msgHtml } from '../util.js';
 import { spacePanel, spaceRows } from '../prepare-space.js';
 import { phaseOf, transferView, fmtBps, fmtBytes } from '../downloadphase.js';
 import { downloadLinks, huggingFaceLinks, linksText, planFileSource, planFirstSource, planSource } from '../links.js';
-import { S, selectedCard, librarySelection, fileOf, newRun, setCurrent, notify, isRunningSelection, buildKeyOf, buildsArray, parseBuilds, buildRoles } from '../store.js';
+import { S, selectedCard, librarySelection, fileOf, newRun, setCurrent, notify, isRunningSelection, buildKeyOf, buildsArray, parseBuilds, buildRoles, invalidateInstancesScope } from '../store.js';
 import { liveDownloads } from '../store.js';
 import { duplicateOf } from '../downloadreg.js';
 import { launchNotice } from '../launchcheck.js';
@@ -12,7 +12,7 @@ import { visionState } from '../visionstate.js';
 import { api } from '../api.js';
 import { fileRoleKey, libraryIdentity } from '../modelidentity.js';
 import { prepareQengError } from '../prepare-guidance.js';
-import { t, th, ta, lz, raw, msgText } from '../i18n.js';
+import { t, th, ta, lz, raw, msgText, sentences } from '../i18n.js';
 
 const el = () => $('[data-view=prepare]');
 // The plan cache: `key` is the last *settled* key (the plan, or the failure, it describes), `flight` the one
@@ -244,7 +244,7 @@ export function multimodalHtml(plan, withOffer = false) {
 /** Coded notices of the plan (a GGUF on Basalt is a compatibility route): shown with the engine choice and on the approval card. */
 export function noticesHtml(plan) {
   const list = plan?.q4?.notices || [];
-  return list.map((n) => `<div class="notice">${ico('warning')}<span>${esc(msgText(n))}</span></div>`).join('');
+  return list.map((n) => `<div class="notice">${ico('warning')}<span>${msgHtml(n)}</span></div>`).join('');
 }
 
 /** The SC117 native Basalt pack, offered as its own model next to a GGUF (never in its place): its relation to the selected file,
@@ -271,7 +271,7 @@ function nativePackBlock(plan) {
     <p class="t-meta">${speed}</p>
     <p class="t-meta">${status}</p>
     <p class="t-meta">${th('prepare.basalt_native_requires', { requires: np.requires || '' })}</p>
-    ${refused ? `<p class="t-meta">${esc(msgText(refused))}</p>` : action}</div></div>`;
+    ${refused ? `<p class="t-meta">${msgHtml(refused)}</p>` : action}</div></div>`;
 }
 
 /** The explicit PLE table choice of a Strata GGUF launch (item 429): choosing is explicit, cancelling changes
@@ -355,14 +355,14 @@ export function planHtml(plan) {
   <ul class="items">${plan.downloads.map((d) => `<li>${ico(d.reuse ? 'link' : 'download', true)}<span class="grow"><span class="t-item mono">${esc(d.name)}</span><span class="t-meta">${d.reuse ? t('prepare.already_here_fingerprint_matches_reused') : t('prepare.needs_download')}${fileSourceLine(plan, d) ? ` · ${esc(fileSourceLine(plan, d))}` : ''}</span></span><span class="badge ${d.reuse ? 'sage' : 'mist'}">${d.reuse ? t('common.reuse') : t('prepare.download')} · ${fmtGb(d.size_gb)}</span></li>`).join('')}
   ${plan.engine_install.needed ? `<li>${ico('engine-llama', true)}<span class="grow"><span class="t-item">${esc(plan.engine_install.label)}</span><span class="t-meta">${t('prepare.the_engine_that_runs_this')}${hint('engine', t('prepare.what_is_an_engine'))}</span></span><span class="badge mist">${plan.engine_install.download_available === false ? t('prepare.engine_missing') : t('prepare.download_mb', { size_mb: plan.engine_install.size_mb })}</span>${plan.engine_install.download_available !== false && (plan.engine_install.size_mb || 0) > 0 ? `<span class="t-meta eng-unpacked-note">${esc(t('prepare.engine_install_unpacked_note'))}</span>` : ''}</li>` : ''}</ul>
   ${links.length ? `<div class="chips"><button class="btn btn-outline sm" data-action="prep-copy-links">${ico('copy', true)}${t('prepare.copy_download_links')}</button>${hfLinks.length ? `<button class="btn btn-ghost sm" data-action="prep-copy-hf-links">${ico('copy', true)}${t('prepare.copy_huggingface_links')}</button>` : ''}</div>
-  <p class="t-meta">${th('prepare.current_source_line', { source: raw(esc(srcName)), endpoint: raw(esc(src?.endpoint || '')) })}${hfLinks.length ? ` ${t('prepare.modelscope_new_fallback')}` : ''}${hfLinks.length ? ` ${th('prepare.fallback_line', { source: raw(esc(fbName)) })}` : ''}</p>
+  <p class="t-meta">${sentences(th('prepare.current_source_line', { source: raw(esc(srcName)), endpoint: raw(esc(src?.endpoint || '')) }), hfLinks.length ? t('prepare.modelscope_new_fallback') : '', hfLinks.length ? th('prepare.fallback_line', { source: raw(esc(fbName)) }) : '')}</p>
   ${Array.isArray(plan.source_notes) && plan.source_notes.length ? `<p class="t-meta">${plan.source_notes.map((n) => esc(th('prepare.source_note_line', { from: sourceName(n.from), to: sourceName(n.to), reason: fallbackText(n.reason) }))).join(' · ')}</p>` : ''}` : ''}
   ${plan.q4?.steps_detail?.length ? `<ul class="items">${plan.q4.steps_detail.map((s) => `<li>${ico('info', true)}<span class="t-meta">${esc(s)}</span></li>`).join('')}</ul>` : ''}
   ${multimodalHtml(plan)}
   ${noticesHtml(plan)}
-  ${plan.q4?.warnings?.length ? `<div class="notice">${ico('warning')}<span>${esc(msgText(plan.q4.warnings[0]))}</span></div>` : ''}
+  ${plan.q4?.warnings?.length ? `<div class="notice">${ico('warning')}<span>${msgHtml(plan.q4.warnings[0])}</span></div>` : ''}
   ${plan.confirm?.required ? `<div class="notice">${ico('lock')}<span>${t('prepare.this_step_is_large_youll')}</span></div>` : ''}
-  ${shownProblems.length ? `<div class="notice">${ico('warning')}<div class="grow"><p class="t-item">${esc(msgText(shownProblems[0]))}</p><div class="chips">${shownProblems[0]?.code === 'qeng_ninfer_missing' ? `<button class="btn btn-primary sm" data-action="choose-engine">${ico('cpu', true)}${t('act.go_engines')}</button>` : `<button class="btn btn-primary sm" data-action="prep-focus-loc">${t('prepare.change_location')}</button><button class="btn btn-outline sm" data-action="goto" data-to="models/find">${t('prepare.choose_smaller_file')}</button>`}</div></div></div>` : ''}`;
+  ${shownProblems.length ? `<div class="notice">${ico('warning')}<div class="grow"><p class="t-item">${msgHtml(shownProblems[0])}</p><div class="chips">${['qeng_ninfer_missing', 'qeng_kvmem_missing'].includes(shownProblems[0]?.code) ? `<button class="btn btn-primary sm" data-action="choose-engine">${ico('cpu', true)}${t('act.go_engines')}</button>` : `<button class="btn btn-primary sm" data-action="prep-focus-loc">${t('prepare.change_location')}</button><button class="btn btn-outline sm" data-action="goto" data-to="models/find">${t('prepare.choose_smaller_file')}</button>`}</div></div></div>` : ''}`;
 }
 
 export function volumeOptions(sel) {
@@ -635,7 +635,7 @@ function drawPlanPage(c, f, cur, run, busy, plan) {
       ${P.err ? planFailureBlock() : ''}
     </section>
     <section class="card" aria-labelledby="h-prev">
-      <header><h2 class="t-card" id="h-prev">${t('prepare.plan_preview')}</h2>${plan && !(plan.ok && !nativeStartBlocked && run?.error?.step === 'launch') ? `<span class="badge ${plan.ok && !nativeStartBlocked ? 'sage' : 'sand'}">${plan.ok && !nativeStartBlocked ? t(ready ? 'downloads.server_running' : 'prepare.ready_to_start') : t(['qeng_ninfer_missing', 'no_build'].includes((plan.problems?.[0] || startProblems[0])?.code) ? 'prepare.engine_missing' : 'prepare.not_enough_space')}</span>` : ''}</header>
+      <header><h2 class="t-card" id="h-prev">${t('prepare.plan_preview')}</h2>${plan && !(plan.ok && !nativeStartBlocked && run?.error?.step === 'launch') ? `<span class="badge ${plan.ok && !nativeStartBlocked ? 'sage' : 'sand'}">${plan.ok && !nativeStartBlocked ? t(ready ? 'downloads.server_running' : 'prepare.ready_to_start') : t(['qeng_ninfer_missing', 'qeng_kvmem_missing', 'no_build'].includes((plan.problems?.[0] || startProblems[0])?.code) ? 'prepare.engine_missing' : 'prepare.not_enough_space')}</span>` : ''}</header>
       ${run ? `<div class="run-block">${runBlock(run)}</div>` : ''}
       ${partialsBlock()}
       ${nativePackBlock(plan)}
@@ -879,6 +879,7 @@ export async function onChange(e) {
     try {
       S.settings = await api.setSettings({ library_root: select.value });
       P.root = S.settings.library_root;
+      invalidateInstancesScope();
     } catch (error) {
       P.root = null;
       select.value = S.settings?.library_root || '';

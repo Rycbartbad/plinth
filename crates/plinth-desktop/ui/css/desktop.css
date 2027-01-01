@@ -1,6 +1,14 @@
 /* Plinth desktop: only what the app needs on top of design/mockups/app.css (staged as vendor/mockup.css).
    Tokens only: no colour, font size, radius, duration or easing is written out here. */
 
+/* One shared scrollbar style for the whole app, vertical and horizontal. WebKit pseudo-elements only:
+   Chromium 121+ (WebView2) ignores them on any element that also sets scrollbar-width or scrollbar-color. */
+::-webkit-scrollbar { width: 12px; height: 12px; }
+::-webkit-scrollbar-track, ::-webkit-scrollbar-corner { background: transparent; }
+::-webkit-scrollbar-thumb { background-color: color-mix(in srgb, var(--color-text) 26%, transparent); background-clip: padding-box; border: 3px solid transparent; border-radius: var(--radius-full); min-height: 40px; min-width: 40px; }
+::-webkit-scrollbar-thumb:hover { background-color: color-mix(in srgb, var(--color-text) 44%, transparent); border-width: 2px; }
+::-webkit-scrollbar-thumb:active { background-color: color-mix(in srgb, var(--color-text) 60%, transparent); border-width: 2px; }
+
 /* brand mark gradient: SVG <stop> colours come from classes because a strict CSP blocks style attributes */
 .emblem-sm .g0 { stop-color: var(--color-slab-top); }
 .emblem-sm .g1 { stop-color: var(--color-slab-mid); }
@@ -9,6 +17,8 @@
 .rail { gap: var(--space-4); overflow-y: auto; }
 .rail .brand { margin-bottom: var(--space-8); flex: none; }
 .rail-item { min-height: 60px; }
+.rail-label { display: inline-flex; align-items: center; justify-content: center; gap: var(--space-2); min-width: 0; max-width: 100%; }
+.rail-beta { display: inline-flex; align-items: center; height: 17px; padding: 0 var(--space-2); border-radius: var(--radius-full); background: var(--color-badge-sand); color: var(--color-badge-ink); font: var(--type-badge-plain); letter-spacing: var(--type-badge-plain-ls); white-space: nowrap; }
 .rail-foot { width: 100%; }
 .rail-foot .rail-item { margin-top: 0; }
 
@@ -104,7 +114,6 @@ dialog .in .items > li, dialog .in .row { min-width: 0; }
 .file-list { display: grid; gap: var(--space-8); }
 .file-list .row { background: var(--color-chip); }
 .file-list .row .tail { display: grid; justify-items: end; gap: var(--space-4); flex: none; }
-.how summary { cursor: pointer; padding: var(--space-8) 0; }
 
 /* prepare */
 .prepare-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr)); }
@@ -139,8 +148,7 @@ dialog .in .items > li, dialog .in .row { min-width: 0; }
 .prep-space details .t-item { margin-top: var(--space-8); }
 
 /* chat */
-.chat-card { gap: var(--space-14); }
-.chat-list { display: grid; gap: var(--space-12); align-content: start; min-height: 260px; max-height: calc(100vh - 380px); overflow: auto; padding: var(--space-4); }
+.chat-list { display: grid; gap: var(--space-12); align-content: start; overflow: auto; padding: var(--space-4); }
 .chat-empty { display: grid; gap: var(--space-8); justify-items: start; }
 .msg { display: grid; gap: var(--space-4); max-width: 80%; padding: var(--space-12) var(--space-16); border-radius: var(--radius-panel); background: var(--color-chip); }
 .msg.user { justify-self: end; background: var(--color-action); color: var(--color-on-action); }
@@ -149,20 +157,22 @@ dialog .in .items > li, dialog .in .row { min-width: 0; }
 .caret { display: inline-block; width: var(--space-8); height: var(--space-14); vertical-align: text-bottom; background: currentColor; border-radius: var(--radius-tile); animation: breathe var(--motion-pulse) var(--motion-ease-standard) infinite alternate; }
 .composer { display: flex; gap: var(--space-8); align-items: flex-end; }
 .composer textarea { flex: 1; min-height: var(--layout-control-h); padding: var(--space-10) var(--space-16); resize: none; }
-.chat-stats { display: flex; gap: var(--space-8); flex-wrap: wrap; }
-.chat-stats b { font-variant-numeric: tabular-nums; color: var(--color-ink); }
-/* the chat's own settings (thinking, longest answer) sit above the stats; the thinking itself is quiet text before the answer */
-.msg .think { font: var(--type-meta); color: var(--color-secondary); opacity: var(--motion-hover-opacity); }
 /* attachments (issue #239): the composer's preview chips, the quiet line a text-only model shows, and the drop target.
    The picture is drawn from the one `data:` URL the message keeps and sends — there is no second copy for a thumbnail. */
 .chat-card { position: relative; }
 .attach-list { display: flex; gap: var(--space-8); flex-wrap: wrap; list-style: none; padding: 0; margin: 0; }
 .attach-chip { display: flex; align-items: center; gap: var(--space-8); min-width: 0; max-width: 280px; padding: var(--space-4) var(--space-4) var(--space-4) var(--space-8); border-radius: var(--radius-full); background: var(--color-chip); }
+.attach-chip.has-fit { max-width: min(100%, 480px); }
+.attach-chip.has-fit .attach-text { flex: 1 1 auto; }
 .attach-thumb { display: block; width: var(--space-34); height: var(--space-34); object-fit: cover; border-radius: var(--radius-full); background: var(--color-pebble); flex: none; }
 .attach-glyph { display: grid; place-items: center; flex: none; width: var(--space-34); height: var(--space-34); border-radius: var(--radius-full); background: var(--color-pebble); color: var(--color-secondary); }
 .attach-text { display: grid; gap: var(--space-2); min-width: 0; }
 .attach-name { font: var(--type-meta); color: var(--color-text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.attach-remove { flex: none; width: var(--space-22); height: var(--space-22); }
+.attach-remove { flex: none; width: var(--space-22); height: var(--space-22); padding: 0; }
+/* issue #781: the one control on a shrunk picture's chip — a framed chip that sends the original, and back. */
+.attach-fit { flex: none; border: var(--layout-hairline) solid var(--color-outline); background: transparent; color: var(--color-ink); transition: background-color var(--t-fast), border-color var(--t-fast), color var(--t-fast), transform var(--t-release); }
+.attach-fit:hover { background: var(--color-hover); border-color: var(--color-ink); color: var(--color-ink); }
+.attach-fit:active { transform: scale(var(--motion-press-scale)); transition-duration: var(--motion-instant); transition-timing-function: var(--motion-ease-exit); }
 .attach-error { display: flex; gap: var(--space-8); align-items: flex-start; font: var(--type-meta); color: var(--color-ink); }
 .attach-error .icon { flex: none; margin-top: var(--space-2); }
 .attach-hint { display: flex; gap: var(--space-8); align-items: center; }
@@ -222,8 +232,6 @@ dialog.onb[open] { display: grid; animation: onb-in var(--motion-long) var(--mot
 .row.pick .tail { display: grid; gap: var(--space-4); justify-items: end; flex: none; }
 .onb-or { display: flex; align-items: center; gap: var(--space-12); }
 .onb-or::before, .onb-or::after { content: ""; flex: 1; border-top: var(--layout-hairline) solid var(--color-hairline); }
-.onb-chat { display: grid; gap: var(--space-12); }
-.onb-chat .chat-list { min-height: 180px; max-height: 300px; }
 .guide { display: grid; gap: var(--space-12); background: var(--color-pebble); border-radius: var(--radius-card); padding: var(--layout-card-padding); }
 
 @media (max-width: 1100px) {
@@ -236,7 +244,7 @@ dialog.onb[open] { display: grid; animation: onb-in var(--motion-long) var(--mot
   .onb-steps li.on { transform: none; }
 }
 
-.toasts[popover] { margin: 0; padding: 0; border: 0; background: transparent; color: inherit; overflow: visible; inset: auto auto var(--space-26) 50%; }
+.toasts[popover] { margin: 0; padding: 0; border: 0; background: transparent; color: inherit; overflow: visible; inset: auto auto var(--space-26) 50%; width: max-content; max-width: calc(100vw - var(--space-34)); }
 .toasts[popover]:not(:popover-open) { display: none; }
 .standalone { padding: var(--space-48); max-width: 560px; margin: auto; }
 
@@ -495,6 +503,9 @@ a.status-pill:active { transform: scale(var(--motion-press-scale)); }
 .engine-list .eng-card .eng-plan-line { font: var(--type-meta); color: var(--color-secondary); white-space: nowrap; }
 .engine-list .eng-card .eng-more { grid-column: 1 / -1; }
 .engine-list .eng-card .eng-warning { grid-column: 1 / -1; }
+.engine-list .eng-card .eng-llama-guide { grid-column: 1 / -1; align-items: center; flex-wrap: wrap; padding: var(--space-8) var(--space-12); border: var(--layout-hairline) solid var(--color-hairline); border-radius: var(--radius-day-box); background: var(--color-chip); }
+.engine-list .eng-card .eng-llama-guide .grow { flex: 1 1 28ch; min-width: 0; }
+.engine-list .eng-card .eng-llama-guide .btn { flex: none; }
 .engine-list .eng-card .eng-more > summary { width: fit-content; margin-left: auto; padding: var(--space-2) 0; color: var(--color-secondary); }
 .engine-list .eng-card .eng-more[open] > summary { margin-bottom: var(--space-4); }
 .engine-list .eng-detail { display: grid; gap: var(--space-4); padding: var(--space-4) 0 var(--space-2); border-top: var(--layout-hairline) solid var(--color-hairline); }
@@ -625,12 +636,6 @@ a.status-pill:active { transform: scale(var(--motion-press-scale)); }
 .download-meter > i { display: block; width: 100%; height: 100%; border-radius: inherit; background: currentColor; transform-origin: left; transform: scaleX(var(--progress, 0)); transition: transform var(--t-base); }
 
 /* ---- Downloads page (0.1.9, screens/downloads.js): 进行中 and 最近记录 as object rows, every action scoped to its row ---- */
-.download-facts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--layout-card-gap); margin-top: var(--space-12); }
-.download-fact { display: flex; align-items: flex-start; gap: var(--space-10); min-width: 0; padding: var(--space-12) var(--space-14); border-radius: var(--radius-card); background: var(--color-pebble); }
-.download-fact .icon { width: var(--size-icon-sm); height: var(--size-icon-sm); flex: none; margin-top: 1px; }
-.download-fact > div { display: grid; gap: 3px; min-width: 0; }
-.download-fact strong { color: var(--color-ink); }
-.download-fact span { color: var(--color-secondary); font: var(--type-meta); line-height: 1.5; }
 .duplicate-note { display: flex; align-items: flex-start; gap: var(--space-10); margin-top: var(--space-12); padding: var(--space-10) var(--space-12); border-radius: var(--radius-row); background: var(--color-badge-mist); color: var(--color-badge-ink); font: var(--type-meta); line-height: 1.5; }
 .duplicate-note .icon { width: var(--size-icon-sm); height: var(--size-icon-sm); flex: none; }
 .duplicate-note > span { flex: 1; min-width: 0; }
@@ -664,7 +669,6 @@ a.status-pill:active { transform: scale(var(--motion-press-scale)); }
 .row-scope { flex: none; display: inline-flex; align-items: center; min-height: 24px; padding: 0 var(--space-8); border-radius: var(--radius-full); background: var(--color-chip); color: var(--color-secondary); font: var(--type-tab-label); }
 .row-action-buttons { display: flex; align-items: center; justify-content: flex-end; gap: var(--space-8); flex-wrap: wrap; }
 @media (max-width: 1100px) {
-  .download-facts { grid-template-columns: minmax(0, 1fr); }
   .download-progress-block { grid-template-columns: minmax(0, 1fr); }
 }
 @media (max-width: 860px) {
@@ -681,7 +685,7 @@ a.status-pill:active { transform: scale(var(--motion-press-scale)); }
 }
 
 /* Studio keeps the selected model and its next action together, even on compact windows. */
-/* At the two-column breakpoint, allow the next-step labels to wrap at
+/* At the two-column breakpoint, allow the strip's labels to wrap at
    word boundaries without stretching the adjacent launch panel. */
 .studio-grid { display: grid; grid-template-columns: minmax(0, 1.42fr) minmax(396px, .88fr); gap: var(--layout-card-gap); }
 .studio-grid .slab { min-height: var(--layout-slab-height); padding: var(--space-18) var(--space-20); gap: var(--space-8); }
@@ -698,8 +702,10 @@ a.status-pill:active { transform: scale(var(--motion-press-scale)); }
 }
 .studio-grid .acts .btn { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
 #slab-main, #slab-main + :last-child { grid-column: 1 / -1; }
-#slab-main { width: 13em; }
-#slab-main:lang(zh) { width: 10em; }
+/* Wide enough for every hero label, including the longest (Find a model for this PC /
+   找适合本机的模型), so the fixed box keeps transitions anchored without wrapping words. */
+#slab-main { width: 17em; }
+#slab-main:lang(zh) { width: 14em; }
 .studio-grid .acts .btn-slab-ghost { min-height: var(--layout-control-h-sm); padding: 0 var(--space-14); font: var(--type-meta); font-weight: 600; }
 .studio-grid .slab h2 { max-width: 100%; overflow-wrap: anywhere; font-size: clamp(24px, 2.2vw, 34px); }
 .studio-grid .slab-model { max-width: 100%; overflow-wrap: anywhere; font: var(--type-meta); }
@@ -759,31 +765,55 @@ a.status-pill:active { transform: scale(var(--motion-press-scale)); }
   --layout-content-max: 1240px;
   --layout-card-gap: 14px;
 }
-.next-step, .studio-recent { display: flex; align-items: center; gap: var(--space-10); overflow-wrap: anywhere; }
-.next-step { background: var(--color-chip); padding: var(--space-12); border-radius: var(--radius-panel); }
-.next-step b { flex: none; background: var(--color-pebble); border-radius: 50%; width: 30px; line-height: 30px; text-align: center; }
-.next-step > div, .studio-recent > div, #library-query { flex: 1; min-width: 0; }
+.studio-recent { display: flex; align-items: center; gap: var(--space-10); overflow-wrap: anywhere; }
+.studio-recent > div, #library-query { flex: 1; min-width: 0; }
+/* Issue #770: the workbench's four-step strip (choose model, choose engine, adjust parameters, start). One framed
+   chip per step: icon, short name, one short status line. The step the person is on carries aria-current="step";
+   done steps are inked like the guide rail's dots. The chips are buttons, so every step has a visible frame. */
+.flow-steps { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--space-8); margin: 0; padding: 0; list-style: none; }
+/* The chip is the only child of its cell: the li grids it so the button fills the cell (a bare button
+   would size to its content) and every step in a row lines up at the same height. */
+.flow-steps > li { display: grid; }
+.flow-step {
+  display: flex; flex-direction: column; align-items: center; gap: var(--space-4);
+  min-width: 0; padding: var(--space-10) var(--space-12);
+  border: var(--layout-hairline) solid var(--color-hairline); border-radius: var(--radius-day-box);
+  background: var(--color-chip); color: var(--color-secondary); text-align: center;
+  transition: background-color var(--t-fast), border-color var(--t-fast), transform var(--t-release);
+}
+.flow-step .flow-badge { display: grid; place-items: center; flex: none; width: var(--space-26); height: var(--space-26); border-radius: var(--radius-full); background: var(--color-pebble); }
+.flow-step .flow-text { display: flex; flex-direction: column; align-items: center; gap: var(--space-2); min-width: 0; max-width: 100%; }
+.flow-step .flow-name, .flow-step .flow-line { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.flow-step .flow-name { font: var(--type-meta); font-weight: 600; color: var(--color-ink); }
+.flow-step .flow-line { font: var(--type-meta); }
+.flow-step.is-done .flow-badge { background: var(--color-ink); color: var(--color-on-action); }
+.flow-step.is-current { border-color: var(--color-ink); background: var(--color-pebble); }
+.flow-step.is-current .flow-badge { color: var(--color-ink); }
+/* At the two-column breakpoint the card stands beside the slab: the four steps become a vertical
+   stepper that fills the column, one framed row per step with the badge at the leading edge. */
+@media (min-width: 1041px) {
+  .flow-card { grid-template-rows: auto minmax(0, 1fr); align-content: stretch; }
+  .flow-steps { grid-template-columns: minmax(0, 1fr); grid-template-rows: repeat(4, minmax(0, 1fr)); }
+  .flow-step { flex-direction: row; justify-content: flex-start; text-align: left; gap: var(--space-12); padding: var(--space-8) var(--space-14); }
+  .flow-step .flow-text { flex: 1; align-items: flex-start; }
+}
+@media (hover: hover) and (pointer: fine) {
+  .flow-step:hover { background: var(--color-hover); border-color: var(--color-outline); }
+  .flow-step:active { transform: scale(var(--motion-press-scale)); transition-duration: var(--motion-instant); transition-timing-function: var(--motion-ease-exit); }
+}
+@media (max-width: 560px) { .flow-steps { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (prefers-reduced-motion: reduce) { .flow-step { transition-property: background-color, border-color; } }
 .studio-overview { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--layout-card-gap); }
-.studio-more > summary, #chat-settings > summary { cursor: pointer; padding: var(--space-8) 0; }
-.chat-layout { display: grid; gap: var(--layout-card-gap); grid-template-columns: minmax(0, 1.45fr) minmax(320px, .65fr); }
-.chat-side { display: grid; gap: var(--layout-card-gap); align-content: start; min-width: 0; }
-.chat-layout .chat-card { display: flex; flex-direction: column; min-height: 570px; }
-.chat-card > header { flex-wrap: wrap; }
-.chat-layout .chat-list { flex: 1 1 280px; min-width: 0; grid-template-columns: minmax(0, 1fr); gap: var(--space-20); padding: var(--space-4); }
-.chat-layout .msg .who { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
-.chat-layout .msg { width: fit-content; max-width: 78%; min-width: 0; }
+.studio-more > summary { cursor: pointer; padding: var(--space-8) 0; }
 .reply-block { display: grid; gap: var(--space-8); min-width: 0; grid-template-columns: minmax(0, 1fr); }
 .reply-stats { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-4) var(--space-12); font: var(--type-meta); color: var(--color-secondary); font-variant-numeric: tabular-nums; }
-.reply-stats strong { color: var(--color-ink); font-weight: 500; }
-.chat-layout .composer { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; }
+.reply-stats strong { color: var(--color-ink); font-weight: 500; white-space: nowrap; }
 .chat-limit { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: var(--space-8); min-width: 0; }
 /* the 16ch box leaves room for the whole English placeholder (or seven digits) beside its padding, border and native
    spinner; a narrow card wraps the field under the caption instead of squeezing the text (issue #587) */
 .chat-limit .input { width: 16ch; max-width: 100%; }
-.chat-name { max-width: 40vw; overflow-wrap: anywhere; white-space: normal; height: auto; }
 @media (max-width: 1040px) {
-  .chat-layout, .studio-overview, .studio-grid { grid-template-columns: minmax(0, 1fr); }
-  .chat-layout .msg { max-width: 92%; }
+  .studio-overview, .studio-grid { grid-template-columns: minmax(0, 1fr); }
 }
 
 .view:is([data-view=settings], [data-view=engines], [data-view=monitor], [data-view=help], [data-view=feedback]) {
@@ -795,9 +825,7 @@ a.status-pill:active { transform: scale(var(--motion-press-scale)); }
 .preferences-nav .btn { justify-content: flex-start; white-space: normal; height: auto; text-align: left; }
 .preferences-list, .engines-grid, .mon-top, .monitor-main, .performance-strip, .help-layout { display: grid; min-width: 0; gap: var(--layout-card-gap); }
 .preferences-group { border-radius: var(--radius-card); background: var(--color-pebble); min-width: 0; scroll-margin-top: var(--space-12); }
-.preferences-group > summary { display: flex; align-items: center; justify-content: space-between; padding: var(--space-18) var(--space-20); cursor: pointer; gap: var(--space-8); }
-.preferences-group > summary > span { display: grid; gap: var(--space-4); }
-.preferences-group[open] > summary .icon { transform: rotate(180deg); }
+.preferences-head { display: grid; gap: var(--space-4); padding: var(--space-18) var(--space-20); border-radius: var(--radius-card); }
 .preferences-group .card { border-radius: 0; background: transparent; border-top: var(--layout-hairline) solid var(--color-hairline); }
 .preferences-group .card:last-child { border-radius: 0 0 var(--radius-card) var(--radius-card); }
 .preferences-group .card > header { flex-wrap: wrap; }
@@ -845,10 +873,8 @@ a.status-pill:active { transform: scale(var(--motion-press-scale)); }
   .preferences-nav { position: static; display: flex; flex-wrap: wrap; }
 }
 
-.preferences-nav .btn[aria-current] { background: var(--color-pebble); font-weight: 600; }
+.preferences-nav .btn[aria-current] { background: var(--color-pebble); font-weight: 600; border-color: var(--color-ink); }
 .preferences-group .card { padding-block: var(--space-14); gap: var(--space-10); }
-.preferences-group > summary { padding-block: var(--space-14); }
-.preferences-group > summary:focus-visible { border-radius: var(--radius-card); }
 .performance-strip .card { gap: var(--space-8); }
 .performance-strip .spark { height: var(--space-26); }
 #ms-chart .chart svg { height: 168px; }
@@ -896,11 +922,9 @@ a.status-pill:active { transform: scale(var(--motion-press-scale)); }
   }
   .view-tabs .tab:active { transform: scale(var(--motion-press-scale)); }
   .seg-pill, .rail-ind { transition-timing-function: var(--motion-spring-selection), var(--motion-ease-standard); }
-
-  .preferences-group > summary .icon { transition: transform var(--t-release); }
   /* One line on purpose: the motion checker reads the whole value of a transition, so nothing in it can hide. */
-  .preferences-group > summary, .acc-head, .download-entry { transition: background-color var(--t-fast), color var(--t-fast), border-color var(--t-select), opacity var(--t-fast), scale var(--t-release); }
-  :is(.preferences-group > summary, .acc-head, .download-entry):active {
+  .acc-head, .download-entry { transition: background-color var(--t-fast), color var(--t-fast), border-color var(--t-select), opacity var(--t-fast), scale var(--t-release); }
+  :is(.acc-head, .download-entry):active {
     scale: var(--motion-press-scale);
     transition-duration: var(--motion-instant);
   }
@@ -970,21 +994,142 @@ a.status-pill:active { transform: scale(var(--motion-press-scale)); }
 .studio-grid .slab-live { position: relative; max-width: 100%; border-color: transparent; }
 .strip-plate { position: absolute; inset: 0; border-radius: inherit; border: var(--layout-hairline) solid var(--color-on-slab-hair); pointer-events: none; }
 
-/* Reserve every hit target even at rest. Only pointer users see the
-   secondary actions tuck in. Keyboard and touch retain full contrast. */
+/* Row actions move a little when a row is picked up; they are fully drawn at rest. */
 @media (hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference) {
   :where(.mcard .acts-row .chips, .library-row .object-actions, .row-action-buttons) > .btn {
     transition: background-color var(--t-fast), color var(--t-fast), border-color var(--t-fast), transform var(--t-release), translate var(--t-select) var(--reveal-delay, 0s), opacity var(--t-fast) var(--reveal-delay, 0s);
-  }
-  :is(.mcard, .library-row, .download-row):not(:hover, :focus-within) :is(.acts-row .chips, .object-actions, .row-action-buttons) > button:not(.btn-primary, .btn-pebble, :disabled, [aria-disabled=true]) {
-    opacity: var(--motion-press-opacity);
-    translate: var(--motion-shift-sm) 0;
-  }
-  :is(.mcard, .library-row, .download-row):hover :is(.acts-row .chips, .object-actions, .row-action-buttons) > button:nth-child(3) {
-    --reveal-delay: var(--motion-stagger-tight);
   }
 }
 @media (prefers-reduced-motion: reduce) {
   .studio-grid .slab h2.swap, .studio-grid .slab .emblem.bump,
   .studio-grid .slab .emblem.bump .e1, .slab-status .dot { animation: none; }
 }
+
+/* ---------- long explanations behind "Details" ---------- */
+.fold-more > summary { width: fit-content; cursor: pointer; }
+.fold-more > summary ~ * { display: block; margin-top: var(--space-4); }
+.eng-dev { display: block; }
+.eng-dev > summary { cursor: pointer; }
+.eng-dev > :not(summary) { margin-top: var(--space-12); }
+#custom-engine-stage { display: grid; gap: var(--space-10); }
+
+/* ---------- narrow windows ---------- */
+/* A page is one column that is never wider than the window: a long title or button row wraps instead of pushing it out. */
+.view { grid-template-columns: minmax(0, 1fr); }
+@media (max-width: 760px) {
+  .page-head { flex-direction: column; align-items: flex-start; gap: var(--space-10); }
+  .page-head > * { min-width: 0; max-width: 100%; }
+  .page-head .t-meta { max-width: 100%; }
+  .page-head .chips, .page-title-row { flex-wrap: wrap; }
+}
+@media (max-width: 900px) {
+  /* The toolbar stays on one line: the guide and update entries keep their icon, their words stay for screen readers. */
+  .top-actions { flex-wrap: nowrap; }
+  #guide-open > span, .upd-badge > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  #status-pill { min-width: 0; white-space: nowrap; overflow: hidden; }
+  #status-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  #status-live { display: none; }
+}
+@media (max-width: 640px) {
+  :root { --layout-rail-width: 80px; }
+  .rail { padding-inline: var(--space-4); }
+  .rail .rail-ind { inset-inline: var(--space-4); }
+  .topbar { padding-inline: var(--space-16); }
+  #status-pill { flex: 1 1 160px; }
+  .g-3 { grid-template-columns: minmax(0, 1fr); }
+  .hl-row { flex-wrap: wrap; }
+  /* a table scrolls sideways in its wrapper; its words are not broken into columns of letters */
+  .tbl-wrap .tbl :is(th, td) { white-space: nowrap; }
+  .hl-row > code.grow { flex: 1 1 100%; min-width: 0; overflow-wrap: anywhere; }
+  /* a bar stuck to the bottom would cover half of a short, narrow window */
+  .save-bar { position: static; }
+  .download-metrics, .download-section .download-metrics { grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); }
+  /* without its words the update entry still differs from the downloads entry beside it */
+  .upd-badge { background: var(--color-badge-sand); color: var(--color-badge-ink); }
+  .download-entry > span[data-i18n] { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+}
+
+/* Short windows: all eight rail entries fit, so Settings and Help never scroll out of sight. 400px is the window's smallest height. */
+@media (max-height: 640px) {
+  .rail { padding-block: var(--space-8); }
+  .rail .brand { margin-bottom: 0; }
+  .rail-item { min-height: 50px; gap: var(--space-4); }
+}
+@media (max-height: 500px) {
+  .rail { gap: 0; padding-block: var(--space-4); }
+  .rail .brand { display: none; }
+  .rail-item { min-height: 44px; gap: 0; }
+}
+
+/* ---------- everything clickable has a frame (DESIGN.md "Clickable things") ---------- */
+/* One style for what would otherwise be a bare icon or word on the surface: a hairline pill, the same height as its row. */
+.btn-ghost, .icon-btn, .chip.upd-badge { border: var(--layout-hairline) solid var(--color-outline); }
+.btn-ghost:hover:not(:disabled), .icon-btn:hover:not(:disabled) { background: var(--color-hover); border-color: var(--color-ink); color: var(--color-ink); }
+.icon-btn:disabled, .icon-btn[aria-disabled="true"] { opacity: 0.4; cursor: not-allowed; }
+button.chip, .chip.upd-badge { min-height: 32px; }
+/* A fold that holds working content (logs, files, advanced settings) is a chip with a chevron, not a browser triangle. */
+summary:not(.think > summary) { display: inline-flex; align-items: center; gap: var(--space-8); width: fit-content; max-width: 100%; min-height: 32px; padding: 0 var(--space-12); border: var(--layout-hairline) solid var(--color-outline); border-radius: var(--radius-full); list-style: none; cursor: pointer; user-select: none; }
+summary:not(.think > summary)::-webkit-details-marker { display: none; }
+summary:not(.think > summary):hover { background: var(--color-hover); border-color: var(--color-ink); }
+summary:not(.think > summary, .chat-cloud > summary, .chat-cut > summary)::after { content: ""; flex: none; width: var(--space-8); height: var(--space-8); margin-left: var(--space-2); border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: translateY(-2px) rotate(45deg); transition: transform var(--motion-short) var(--motion-spring-soft); }
+details[open] > summary:not(.think > summary, .chat-cloud > summary, .chat-cut > summary)::after { transform: translateY(2px) rotate(225deg); }
+.think > summary { min-height: 32px; display: inline-flex; align-items: center; padding: 0 var(--space-12); border: var(--layout-hairline) solid var(--color-outline); border-radius: var(--radius-full); cursor: pointer; }
+.fold-more > summary ~ * { margin-top: var(--space-8); }
+
+/* ---------- one height per row ---------- */
+/* The segmented control is as tall as a small button (2 + 32 + 2 = --layout-control-h-sm). */
+.seg { padding: var(--space-2); }
+/* Beside a full-height field or button, the small ones grow to match. */
+:is(.chips, .input-row, .foot):has(> .btn:not(.sm), > .input) > .btn.sm { min-height: var(--layout-control-h); }
+.input-row:has(> .input) > .icon-btn { width: var(--layout-control-h); height: var(--layout-control-h); }
+.mon-ctl .input, .library-tools .input { min-height: var(--layout-control-h-sm); }
+.chat-pi-full-default-opt { min-height: 32px; align-items: center; }
+#chat-send { min-height: var(--layout-control-h-sm); height: var(--layout-control-h-sm); }
+
+/* ---------- info button and its card ---------- */
+/* A 36px hit area (one row height) draws a 28px circle, the height of a chip. */
+.info-btn {
+  position: relative;
+  width: var(--layout-control-h-sm);
+  height: var(--layout-control-h-sm);
+  padding: var(--space-4);
+  border: 0;
+  border-radius: var(--radius-full);
+  background-color: var(--color-pebble);
+  background-clip: content-box;
+  flex: none;
+  vertical-align: middle;
+}
+.info-btn::before {
+  content: "";
+  position: absolute;
+  inset: var(--space-4);
+  border: var(--layout-hairline) solid var(--color-outline);
+  border-radius: var(--radius-full);
+  pointer-events: none;
+  transition: border-color var(--t-fast);
+}
+.info-btn:hover:not(:disabled) { background-color: var(--color-hover); background-clip: content-box; color: var(--color-ink); }
+.info-btn:hover:not(:disabled)::before { border-color: var(--color-ink); }
+.info-btn:focus-visible { outline: none; animation: none; }
+.info-btn:focus-visible::before { outline: var(--layout-focus-w) solid var(--color-focus); outline-offset: var(--layout-focus-offset); }
+.title-info { display: flex; align-items: center; gap: var(--space-8); min-width: 0; flex-wrap: wrap; }
+.field > :is(label, .lbl):has(> .info-btn), .param .lbl:has(> .info-btn) { justify-content: flex-start; }
+.info-card { position: fixed; inset: auto; margin: 0; box-sizing: border-box; width: min(360px, calc(100vw - 16px)); max-height: min(420px, calc(100vh - 16px)); overflow-y: auto; padding: var(--space-14); border: var(--layout-hairline) solid var(--color-outline); border-radius: var(--radius-day-box); background: var(--color-pebble); color: var(--color-text); box-shadow: 0 6px 14px rgba(0, 0, 0, 0.1); text-align: start; overflow-wrap: anywhere; }
+.info-card:popover-open { display: grid; gap: var(--space-10); justify-items: start; animation: info-in var(--motion-base) var(--motion-spring-soft); }
+.info-card h3 { color: var(--color-ink); }
+.info-card div { display: grid; gap: var(--space-10); }
+.info-line { display: flex; align-items: flex-start; gap: var(--space-10); margin: 0; font: var(--type-meta); }
+.info-line > .icon { flex: none; margin-top: var(--space-2); color: var(--color-ink); }
+.info-card ul { display: grid; gap: var(--space-8); margin: 0; padding: 0; list-style: none; }
+@keyframes info-in { from { opacity: 0; transform: translateY(calc(var(--space-8) * -1)) scale(0.97); } }
+@media (prefers-reduced-motion: reduce) { .info-card:popover-open { animation: none; } summary::after, .info-btn::before { transition: none; } }
+
+/* The logs page stacks a three-card row over a 2:1 row: the 2:1 split uses the same three columns, so the edges line up. */
+@media (min-width: 1101px) {
+  #m-logs .g-8-4 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  #m-logs .g-8-4 > :first-child { grid-column: span 2; }
+}
+
+/* Inside a line of text the button keeps its 36px target without making that line taller than its neighbours. */
+:is(span, p, h2, h3, h4, label, .lbl, .k, .t-meta, .t-item, .t-card) > .info-btn { margin-block: calc(-1 * var(--space-8)); }

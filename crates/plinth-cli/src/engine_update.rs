@@ -11,6 +11,7 @@ use std::sync::Arc;
 use clap::Args;
 use plinth_engines::download::{DownloadRequest, Downloader, RuntimeDownloader};
 use plinth_engines::update::{ChecksumTrust, EngineUpdateInfo, IssueState, UpdateOptions, UpdateOutcome, UpdateSupport, Updater};
+use plinth_engines::hardware::HardwareFacts;
 use plinth_engines::{Backend, EngineId, Error, Progress};
 use plinth_hub::compat::LlamaCppBuild;
 use plinth_runtime::settings::{Settings, SettingsStore};
@@ -127,6 +128,7 @@ fn print_info(i: &EngineUpdateInfo) {
         let src = match i.checksum_trust {
             Some(ChecksumTrust::Pinned) => "; SHA-256 pinned in Plinth",
             Some(ChecksumTrust::SignedManifest) => "; SHA-256 from Plinth's signed engine list",
+            Some(ChecksumTrust::PublisherFeed) => "; SHA-256 from Strata's publisher-signed update feed",
             Some(ChecksumTrust::GithubOfficial) => "; SHA-256 from github.com",
             Some(ChecksumTrust::MirrorOnly) => "; SHA-256 seen via a mirror only, the update asks the signed list and github.com itself and refuses without an answer",
             _ => "",
@@ -175,7 +177,7 @@ pub fn check_updates(a: CheckArgs) -> Res<u8> {
     let u = updater(&a.lib, &a.settings)?;
     let list = match &a.engine {
         Some(e) => vec![u.check(parse_word::<EngineId>(e)?, a.refresh)],
-        None => u.check_all(a.refresh),
+        None => u.check_all_for_hardware(&HardwareFacts::probe_without_processes().facts, a.refresh),
     };
     let signed = u.signed_manifest();
     if out::json() {
@@ -249,6 +251,7 @@ fn update_dry_run(a: &UpdateArgs, id: EngineId, u: &Updater) -> Res<u8> {
 
 pub fn update(a: UpdateArgs) -> Res<u8> {
     let id: EngineId = parse_word(&a.engine)?;
+    let _use_gate = a.lib.shared_gate()?;
     let mut u = updater(&a.lib, &a.settings)?;
     if a.dry_run {
         return update_dry_run(&a, id, &u);
@@ -296,6 +299,7 @@ pub fn update(a: UpdateArgs) -> Res<u8> {
             println!("  checksum source: {}", match t {
                 ChecksumTrust::Pinned => "pinned in Plinth",
                 ChecksumTrust::SignedManifest => "Plinth's signed engine list",
+                ChecksumTrust::PublisherFeed => "Strata's publisher-signed update feed",
                 ChecksumTrust::GithubOfficial => "github.com (official API)",
                 ChecksumTrust::MirrorOnly => "a download mirror only (NOT verified against GitHub)",
                 ChecksumTrust::Missing => "none",
@@ -317,6 +321,7 @@ pub fn update(a: UpdateArgs) -> Res<u8> {
 
 pub fn rollback(a: RollbackArgs) -> Res<u8> {
     let id: EngineId = parse_word(&a.engine)?;
+    let _use_gate = a.lib.shared_gate()?;
     let u = Updater::new(a.lib.library()?, &[], None)?;
     match u.rollback(id, false) {
         Ok(r) => {

@@ -3,10 +3,11 @@
 // the run folder's own log. The list is read when the page opens and again after every operation: the answer is the
 // state after the operation, never a promise. Creating and removing definitions is the next slice (the CLI writes them
 // today, `plinth instance create`), so this page never fakes a form for it.
-import { $, esc, ico, toast, bad, applyVars, hint, gatewayBase, ENGINE_NAME, ENGINE_BADGE, ENGINE_ICON } from '../util.js';
-import { S, loadInstances, loadInstanceLogs } from '../store.js';
+import { $, esc, ico, toast, bad, applyVars, hint, gatewayBase, ENGINE_NAME, ENGINE_BADGE, ENGINE_ICON, infoButton, infoLine, tabBar, errorBlock, openDlg, closeDlg, go } from '../util.js';
+import { S, loadInstances, loadInstanceLogs, instancesScopeToken } from '../store.js';
 import { api } from '../api.js';
 import { t, raw, th, msgText } from '../i18n.js';
+import { foldMore } from '../hub.js';
 import { gatewayErrorHtml } from './logs.js';
 
 const el = () => $('[data-view=instances]');
@@ -67,7 +68,7 @@ function refusalBlock(e) {
   const params = e?.params || {};
   const alias = params.alias || '';
   const button = r.action
-    ? `<button class="btn btn-outline sm" data-action="${r.action}"${alias ? ` data-alias="${esc(alias)}"` : ''}>${ico(r.icon, true)}${esc(t(r.label))}</button>`
+    ? `<button class="btn btn-outline sm" data-action="${r.action}"${alias ? ` data-alias="${esc(alias)}"` : ''} data-scope="${instancesScopeToken()}">${ico(r.icon, true)}${esc(t(r.label))}</button>`
     : '';
   return `<div class="err-block ins-err" role="alert" data-code="${esc(code)}">${ico('error')}<div class="grow">
     <p class="t-item">${esc(what)}</p>
@@ -127,19 +128,17 @@ function rowHtml(row) {
     <span class="grow">
       <span class="t-item ins-title"><span class="ins-alias">${esc(row.alias)}</span>${badge(colour, icon, t(key))}${row.port && serving(row) ? badge('mist', 'api', t('instances.port', { port: row.port })) : ''}</span>
       ${engine || model ? `<span class="t-meta ins-what">${esc([engine, model].filter(Boolean).join(' · '))}</span>` : ''}
-      ${modelAlias}
-      ${device ? `<span class="t-meta ins-what">${esc(t('instances.saved_device', { device }))}</span>` : ''}
       ${stoppedHint}
       ${url ? `<span class="t-meta mono ins-serves">${esc(t('instances.serves', { url }))}</span>` : exit}
       ${noBuild(row) ? noBuildBlock() : ''}
       ${row.error ? refusalBlock({ code: 'instance_unreadable', params: { detail: row.error } }) : ''}
-      ${processId}
+      ${modelAlias || device || processId ? foldMore(`ins-${row.alias}`, `${modelAlias}${device ? `<span class="t-meta ins-what">${esc(t('instances.saved_device', { device }))}</span>` : ''}${processId}`) : ''}
     </span>
     <span class="ins-act"><span class="chips">
-      <button class="btn btn-outline sm" type="button" data-action="ins-start" data-alias="${esc(row.alias)}"${off(canStart(row))}>${ico('start', true)}${esc(t('common.start'))}</button>
-      <button class="btn btn-outline sm" type="button" data-action="ins-stop" data-alias="${esc(row.alias)}"${off(canStop(row))}>${ico('stop', true)}${esc(t('common.stop'))}</button>
-      <button class="btn btn-outline sm" type="button" data-action="ins-restart" data-alias="${esc(row.alias)}"${off(canRestart(row))}>${ico('restart', true)}${esc(t('instances.restart'))}</button>
-      <button class="btn btn-ghost sm" type="button" data-action="ins-logs" data-alias="${esc(row.alias)}"${off(!!d)}>${ico('logs', true)}${esc(t('common.logs'))}</button>
+      <button class="btn btn-outline sm" type="button" data-action="ins-start" data-alias="${esc(row.alias)}" data-scope="${instancesScopeToken()}"${off(canStart(row))}>${ico('start', true)}${esc(t('common.start'))}</button>
+      <button class="btn btn-outline sm" type="button" data-action="ins-stop" data-alias="${esc(row.alias)}" data-scope="${instancesScopeToken()}"${off(canStop(row))}>${ico('stop', true)}${esc(t('common.stop'))}</button>
+      <button class="btn btn-outline sm" type="button" data-action="ins-restart" data-alias="${esc(row.alias)}" data-scope="${instancesScopeToken()}"${off(canRestart(row))}>${ico('restart', true)}${esc(t('instances.restart'))}</button>
+      <button class="btn btn-ghost sm" type="button" data-action="ins-logs" data-alias="${esc(row.alias)}" data-scope="${instancesScopeToken()}"${off(!!d)}>${ico('logs', true)}${esc(t('common.logs'))}</button>
     </span></span>
   </div>`;
 }
@@ -147,9 +146,10 @@ function rowHtml(row) {
 function listHtml() {
   const i = S.instances;
   if (!i.loaded) return `<p class="t-meta">${t('common.reading')}</p>`;
-  // A list that could not be read is not an empty library: the refusal above is the whole answer, and saying "no
-  // instances yet" beside it would be two answers to one question.
-  if (!i.rows.length) return i.error ? '' : `<div class="empty" id="ins-empty"><p class="t-item">${t('instances.empty_title')}</p><p class="t-meta">${t('instances.empty_note')}</p>
+  // A failed read must not show earlier rows/actions as if they were still the current library's answer: the refusal
+  // above is the whole answer (an empty library is not shown beside it either).
+  if (i.error) return '';
+  if (!i.rows.length) return `<div class="empty" id="ins-empty"><p class="t-item">${t('instances.empty_title')}</p><p class="t-meta">${t('instances.empty_note')}</p>
     <div class="chips"><button class="btn btn-ghost sm" type="button" data-action="copy" data-copy="plinth instance list" data-done="${esc(t('common.copied'))}">${ico('copy', true)}${esc(t('instances.copy_cli'))}</button></div></div>`;
   const migrated = i.migration?.created
     ? `<p class="t-meta ins-migrated">${esc(th('instances.migrated', { alias: raw(esc(i.migration.alias || 'default')), backup: raw(esc(i.migration.backup_dir || t('common.none'))) }))}</p>`
@@ -187,11 +187,10 @@ function apiCard() {
     <p class="t-meta">${t('instances.api_note')}</p>`
     : `<div class="ins-routing" data-routing="off" data-routing-source="${esc(i.routingSource || 'desktop')}">
       ${base ? `<p class="t-meta ins-api-note">${esc(t('instances.api_note_off'))}</p>` : ''}
-      <p class="t-item">${esc(t('instances.routing_off'))}</p>
-      <p class="t-meta">${esc(t('instances.routing_off_hint', { alias: ALIAS_PATH }))}</p>
+      <div class="title-info"><p class="t-meta">${esc(t('instances.routing_off'))}</p>${infoButton(t('instances.routing_off'), infoLine('info', esc(t('instances.routing_off_hint', { alias: ALIAS_PATH }))))}</div>
     </div>`;
   return `<section class="card ins-api" aria-labelledby="h-insapi">
-    <header><h2 class="t-card" id="h-insapi">${t('instances.api_title')}</h2>${hint('api')}</header>
+    <header><div class="title-info"><h2 class="t-card" id="h-insapi">${t('instances.api_title')}</h2>${hint('api')}</div></header>
     ${i.refused ? refusalBlock(i.refused) : ''}
     <div class="key-row">${address}</div>
     ${failure}
@@ -214,11 +213,11 @@ function logsCard() {
     ? refusalBlock(l.error)
     : l.loading
       ? `<p class="t-meta">${t('common.reading')}</p>`
-      : `<div class="ins-run"><p class="t-meta">${t('instances.run_dir')}</p>${l.run_dir ? `<div class="key-row"><span class="keybox mono">${esc(l.run_dir)}</span><button class="btn btn-ghost sm" type="button" data-action="ins-reveal" data-path="${esc(l.run_dir)}">${ico('folder', true)}${esc(t('common.show_in_folder'))}</button></div>` : `<p class="t-meta">${t('instances.no_run_dir')}</p>`}</div>
+      : `<div class="ins-run"><p class="t-meta">${t('instances.run_dir')}</p>${l.run_dir ? `<div class="key-row"><span class="keybox mono">${esc(l.run_dir)}</span><button class="btn btn-ghost sm" type="button" data-action="ins-reveal" data-path="${esc(l.run_dir)}" data-scope="${instancesScopeToken()}">${ico('folder', true)}${esc(t('common.show_in_folder'))}</button></div>` : `<p class="t-meta">${t('instances.no_run_dir')}</p>`}</div>
         ${l.tail ? `<pre class="code ins-log" tabindex="0">${esc(l.tail)}</pre>` : `<p class="t-meta">${t('instances.logs_empty')}</p>`}`;
   return `<section class="card span-all ins-logs" id="ins-logs" aria-labelledby="h-inslogs">
     <header><h2 class="t-card" id="h-inslogs" tabindex="-1">${esc(t('instances.logs_title', { alias: l.alias }))}</h2>
-      <button class="btn btn-ghost sm" type="button" data-action="ins-logs-close">${ico('close', true)}${esc(t('common.close'))}</button></header>
+      <button class="btn btn-ghost sm" type="button" data-action="ins-logs-close" data-scope="${instancesScopeToken()}">${ico('close', true)}${esc(t('common.close'))}</button></header>
     <p class="t-meta">${esc(t('instances.logs_note'))}</p>
     ${body}
   </section>`;
@@ -227,13 +226,14 @@ function logsCard() {
 export function render() {
   el().innerHTML = `
     <div class="page-head">
-      <div><p class="t-eyebrow">${t('instances.eyebrow')}</p><h1 class="t-display" id="h-instances" tabindex="-1">${t('common.instances')}</h1></div>
-      <p class="t-meta">${t('instances.intro')}</p>
+      <div><h1 class="t-display" id="h-instances" tabindex="-1">${t('common.studio')}</h1>
+        <p class="t-meta">${t('instances.intro')}</p></div>
     </div>
+    ${tabBar('workspace')}
     <div class="stack instances-page">
       ${apiCard()}
       <section class="card" aria-labelledby="h-inslist">
-        <header><h2 class="t-card" id="h-inslist">${t('instances.list_title')}</h2><span class="t-meta">${t('instances.list_note')}</span></header>
+        <header><h2 class="t-card" id="h-inslist">${t('instances.list_title')}</h2><button class="btn btn-primary sm" type="button" data-action="ins-new">${ico('plus', true)}${t('instances.new_setup')}</button></header>
         ${S.instances.opError ? refusalBlock(S.instances.opError) : ''}
         ${S.instances.error ? refusalBlock(S.instances.error) : ''}
         ${S.instances.busy ? `<p class="t-meta ins-busy" role="status">${esc(t('instances.busy', { alias: S.instances.busy.alias }))}</p>` : ''}
@@ -247,10 +247,9 @@ export function render() {
 }
 
 function load() {
-  S.instances.reading = true;
+  // loadInstances owns the loading flag so a superseded read cannot clear a newer one.
   loadInstances()
-    .catch(() => { /* loadInstances keeps the failure in S.instances.error; the page words it */ })
-    .finally(() => { S.instances.reading = false; });
+    .catch(() => { /* loadInstances keeps the failure in S.instances.error; the page words it */ });
 }
 
 /** Anything else that changed: the definitions, their logs, or the gateway address the header shows. */
@@ -267,26 +266,94 @@ async function operate(btn, kind) {
   if (S.instances.busy || !CALLS[kind]) return;
   const alias = btn?.dataset.alias;
   if (!alias) return;
+  const renderedScope = btn?.dataset?.scope;
+  const scope = instancesScopeToken();
+  const sameScope = () => scope === instancesScopeToken() && renderedScope === String(scope);
+  const rowCurrent = () => S.instances.loaded && !S.instances.error && S.instances.rows.some((r) => r.alias === alias);
+  if (!sameScope() || !rowCurrent()) return;
   S.instances.busy = { alias, op: kind };
   S.instances.opError = null;
   render();
   try {
+    // Re-check immediately before the actual dispatch: an action held across an async confirmation or a library switch
+    // must not reach a new library's same-alias instance.
+    if (!sameScope() || !rowCurrent()) return;
     await CALLS[kind](alias);
+    if (scope !== instancesScopeToken()) return;
     toast(t(DONE[kind], { alias }), kind === 'stop' ? 'stop' : 'start');
     await loadInstances();
   } catch (e) {
+    if (scope !== instancesScopeToken()) return;
     // The refusal stays on the page (with its next step) until the person acts again; the list is re-read anyway, so
     // the row shows the state the operation left behind.
     S.instances.opError = e.coded || { code: null };
     bad(null, e.coded ? e.message : t('instances.unavailable'));
     await loadInstances();
   } finally {
-    S.instances.busy = null;
-    render();
+    if (scope === instancesScopeToken()) {
+      S.instances.busy = null;
+      render();
+    }
   }
 }
 
+/* ---------- new model setup ---------- */
+/** Model files a setup can name: one per model (the first part of a split one), never a companion. The library's
+ *  own role (`file_kind` in real/library.rs) tells a model from a projector, draft layer or PLE table. */
+const modelFiles = () => S.library.flatMap((l) => (l.files || [])
+  .filter((f) => (f.kind || 'model') === 'model' && !/-(?!00001-)\d{5}-of-\d{5}\./.test(f.name))
+  .map((f) => ({ id: f.id, label: `${l.name} · ${f.name}`, engine: l.engine })));
+
+function setupDialog() {
+  const models = modelFiles();
+  const engines = S.engines.filter((e) => e.installed);
+  const head = `<h2 class="t-section" id="h-setup">${t('instances.new_setup')}</h2>`;
+  const cancel = `<button class="btn btn-ghost" type="button" data-action="dlg-close" data-dlg="dlg-setup">${t('common.cancel')}</button>`;
+  if (!models.length || !engines.length) {
+    const [text, action, label] = models.length ? ['instances.err_no_build', 'choose-engine', 'instances.go_engines'] : ['instances.setup_no_model', 'choose-file', 'common.choose_a_model'];
+    return `<div class="in">${head}<p class="t-item">${t(text)}</p><div class="foot">${cancel}<button class="btn btn-primary" type="button" data-action="ins-setup-go" data-to="${action}">${t(label)}</button></div></div>`;
+  }
+  const option = (value, label, chosen) => `<option value="${esc(value)}"${chosen ? ' selected' : ''}>${esc(label)}</option>`;
+  return `<div class="in">${head}
+    <div class="field"><label for="setup-model">${t('instances.setup_model')}</label><select class="input" id="setup-model">${models.map((m) => option(m.id, m.label)).join('')}</select></div>
+    <div class="field"><label for="setup-engine">${t('common.engine')}</label><select class="input" id="setup-engine">${engines.map((e) => option(e.id, ENGINE_NAME[e.id] || e.name, e.id === models[0].engine)).join('')}</select></div>
+    <div class="field"><label for="setup-name">${t('instances.setup_name')}</label><input class="input" id="setup-name" autocomplete="off" spellcheck="false" placeholder="coder"></div>
+    <details><summary>${t('tuning.engine_options')}</summary><div class="field"><label for="setup-context">${t('instances.setup_context')}</label><input class="input mono" id="setup-context" type="number" min="1" inputmode="numeric"></div></details>
+    <div id="setup-error"></div>
+    <div class="foot">${cancel}<button class="btn btn-primary" type="button" data-action="ins-save">${t('instances.setup_create')}</button></div>
+  </div>`;
+}
+
+async function saveSetup(button) {
+  const dlg = document.getElementById('dlg-setup');
+  const value = (id) => dlg.querySelector(`#${id}`)?.value.trim() || '';
+  const name = value('setup-name');
+  if (!name) { dlg.querySelector('#setup-name').focus(); return; }
+  button.disabled = true;
+  try {
+    // The backend builds the record by the command line's rules and its refusal is shown as it says it.
+    await api.instanceNew({ name, model: value('setup-model'), engine: value('setup-engine'), context: Number(value('setup-context')) || null });
+  } catch (e) {
+    button.disabled = false;
+    dlg.querySelector('#setup-error').innerHTML = errorBlock(e);
+    return;
+  }
+  closeDlg(dlg);
+  toast(t('instances.setup_done', { alias: name }), 'success');
+  await loadInstances().catch(() => {});
+}
+
 export const actions = {
+  'ins-new'() {
+    const dlg = document.getElementById('dlg-setup');
+    dlg.innerHTML = setupDialog();
+    openDlg(dlg);
+  },
+  'ins-save'(b) { return saveSetup(b); },
+  'ins-setup-go'(b) {
+    closeDlg(document.getElementById('dlg-setup'));
+    go(b.dataset.to === 'choose-engine' ? 'engines' : modelFiles().length ? 'models/downloaded' : 'models/find');
+  },
   // The page is its own reader: nothing else refreshes the definitions, so every operation ends by reading them again.
   async 'ins-reload'() { S.instances.opError = null; await loadInstances(); render(); },
   'ins-start'(b) { return operate(b, 'start'); },
@@ -295,14 +362,29 @@ export const actions = {
   async 'ins-logs'(b) {
     const alias = b?.dataset.alias;
     if (!alias) return;
+    const scope = instancesScopeToken();
+    const renderedScope = b?.dataset?.scope;
+    if (renderedScope !== String(scope)) return;
     S.instances.logs = { alias, loading: true, tail: '', run_dir: null, error: null };
     render();
     await loadInstanceLogs(alias);
+    if (scope !== instancesScopeToken()) return;
     render();
     document.getElementById('h-inslogs')?.focus({ preventScroll: true });
+    // the log card sits below the list; without this a click on Logs shows nothing in a short window
+    document.getElementById('ins-logs')?.scrollIntoView?.({ block: 'nearest' });
   },
-  'ins-logs-close'() { S.instances.logs = null; render(); },
+  'ins-logs-close'(b) {
+    const scope = instancesScopeToken();
+    const renderedScope = b?.dataset?.scope;
+    if (renderedScope !== String(scope)) return;
+    S.instances.logs = null;
+    render();
+  },
   async 'ins-reveal'(b) {
+    const scope = instancesScopeToken();
+    const renderedScope = b?.dataset?.scope;
+    if (renderedScope !== String(scope)) return;
     try { await api.reveal(b.dataset.path); } catch (e) { bad(b, e.coded ? e.message : t('instances.unavailable')); }
   },
 };

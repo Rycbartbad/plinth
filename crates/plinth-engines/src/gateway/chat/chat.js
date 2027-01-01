@@ -1,4 +1,4 @@
-import { compact, context, canCompact } from './context.js';
+import { compact, context, canCompact, summaryBeyond, byteLength } from './context.js';
 
 const $ = id => document.getElementById(id);
 let appHeight = 0;
@@ -34,6 +34,7 @@ const errors = {
   space: t('空间不足，无法安全容纳摘要、最近一轮、草稿和回复。请缩短草稿或新建对话。', 'Not enough room for the summary, recent turn, draft and reply. Shorten the draft or start a new chat.'),
   failed: t('生成失败，请重试或新建对话。', 'Generation failed. Retry or start a new chat.'),
   changed: t('模型已更换，请重新连接。', 'Model changed. Reconnect.'),
+  long: t('模型写的总结太长，已停止接收。再试一次，或换一个模型。', 'The model wrote far too much. It became longer than the text it is about, so Plinth stopped it. Try again, or use another model.'),
 };
 let session = '-', model = null, messages = [], job = null, status = '', needsKey = false;
 const unsent = [];
@@ -101,10 +102,12 @@ async function refresh(signal, key) {
   if (!model) throw new Error('model');
   if (changed && messages.length) throw new Error('changed');
 }
-async function stream(history, signal, max_tokens, append) {
-  const r = await post('/v1/chat/completions', { model: model.id, generation: model.generation, messages: history, max_tokens }, signal);
+async function stream(history, signal, summary, append) {
+  const r = await post('/v1/chat/completions', { model: model.id, generation: model.generation, messages: history, summary }, signal);
   const reader = r.body.pipeThrough(new TextDecoderStream()).getReader();
-  let buf = '', text = '', total, finished = false;
+  let buf = '', text = '', bytes = 0, usage, thinking = false, finished = false;
+  // A summary may be as long as the text it is about, and no longer than the desktop allows (compact.rs LONGEST).
+  const about = summary ? byteLength(String(history.at(-1)?.content ?? '')) : 0;
   try {
     while (true) {
       const {value, done} = await reader.read();
@@ -118,16 +121,22 @@ async function stream(history, signal, max_tokens, append) {
         if (data === '[DONE]') { finished = true; break; }
         const event = JSON.parse(data);
         const choice = event.choices?.[0];
-        if (event.error || (max_tokens && choice?.finish_reason === 'length')) throw new Error('failed');
+        if (event.error || (summary && choice?.finish_reason === 'length')) throw new Error('failed');
         const delta = choice?.delta?.content;
-        if (delta) { text += delta; append?.(text); }
-        total = event.usage?.total_tokens ?? total;
+        if (delta) {
+          bytes += byteLength(delta);
+          if (summary && summaryBeyond(bytes, about)) throw new Error('long');
+          text += delta;
+          append?.(text);
+        }
+        thinking ||= !!choice?.delta?.reasoning_content;
+        usage = event.usage ?? usage;
       }
       if (finished) break;
     }
   } finally { await reader.cancel().catch(() => {}); }
   if (!finished || !text.trim()) throw new Error(finished ? 'failed' : 'offline');
-  return { text, total };
+  return { text, thinking, stats: { total_tokens: usage?.total_tokens, prompt_tokens: usage?.prompt_tokens } };
 }
 function restore(op) {
   if (!op?.prompt) return;
@@ -167,8 +176,8 @@ async function run(kind, key, retry) {
           status = t('正在总结 · 第 ' + pass + ' 轮', 'Summarizing · pass ' + pass) + ' · ' + n + '/' + count;
           paint();
         },
-        async generate(history, max) {
-          const result = await stream(history, signal, max);
+        async generate(history) {
+          const result = await stream(history, signal, true);
           await refresh(signal);
           return result.text;
         },
@@ -182,12 +191,12 @@ async function run(kind, key, retry) {
       bubble(user);
       const live = bubble({role:'assistant', content:'…'});
       const history = [...messages, user].map(({role, content}) => ({role, content}));
-      const {text, total} = await stream(history, signal, undefined, value => {
+      const {text, thinking, stats} = await stream(history, signal, false, value => {
         live.data = value;
         $('log').scrollTop = $('log').scrollHeight;
       });
       signal.throwIfAborted();
-      messages.push(user, {role:'assistant', name:model.name, content:text, stats:{total_tokens:total}});
+      messages.push(user, {role:'assistant', name:model.name, content:text, thinking, stats});
       op.prompt = null;
     }
   } catch (error) {

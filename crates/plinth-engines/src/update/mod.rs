@@ -41,7 +41,7 @@ use crate::library::{utc_iso, Library};
 use crate::llama_cpp::{builds, catalog};
 use crate::types::*;
 
-pub use github::{FetchOrigin, GithubClient};
+pub use github::{FetchOrigin, GithubClient, RateLimitInfo, RateLimitKind, RateLimitNotice};
 pub use issues::{IssueState, IssueStatus};
 pub use smoke::{SmokeKind, SmokeReport, SmokeStep};
 
@@ -49,6 +49,8 @@ pub const LLAMA_REPO: &str = "ggml-org/llama.cpp";
 pub const STRATA_REPO: &str = "Niko1221/Strata";
 pub const POLYSTRATA_REPO: &str = "simplexai-labs/PolyStrata";
 pub const BASALT_REPO: &str = "jesdga95/basalt";
+/// The community Ada/RTX 40 fork's own repository; its releases and updates never mix with official Basalt.
+pub const BASALT_ADA_REPO: &str = "KurrynDev13/Basalt-Ada";
 
 /// How an engine is updated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,6 +87,10 @@ pub enum ChecksumTrust {
     /// it is the source that works where `api.github.com` does not, and it is as trusted as a pin: the same project
     /// signs it.
     SignedManifest,
+    /// The Strata publisher's signed update feed ([`crate::strata::publisher_feed`]): files listed there by
+    /// exact name, size and SHA-256, covered by Strata's Ed25519 signature with a key embedded in Plinth.
+    /// Same rank as the signed engine list.
+    PublisherFeed,
     /// The digest GitHub's official API (api.github.com, directly or with the user's own token)
     /// publishes for the release file.
     GithubOfficial,
@@ -98,14 +104,14 @@ pub enum ChecksumTrust {
 impl ChecksumTrust {
     /// Safe to install without asking.
     pub fn is_trusted(self) -> bool {
-        matches!(self, ChecksumTrust::Pinned | ChecksumTrust::SignedManifest | ChecksumTrust::GithubOfficial)
+        matches!(self, ChecksumTrust::Pinned | ChecksumTrust::SignedManifest | ChecksumTrust::PublisherFeed | ChecksumTrust::GithubOfficial)
     }
 
     /// How strong the source is, for the "weakest source of these files" answer: a pin and the signed list are as
     /// strong as each other, `api.github.com` a step below (it is one HTTPS lookup, not a signature Plinth holds).
     fn rank(self) -> u8 {
         match self {
-            ChecksumTrust::Pinned | ChecksumTrust::SignedManifest => 3,
+            ChecksumTrust::Pinned | ChecksumTrust::SignedManifest | ChecksumTrust::PublisherFeed => 3,
             ChecksumTrust::GithubOfficial => 2,
             ChecksumTrust::MirrorOnly => 1,
             ChecksumTrust::Missing => 0,
@@ -125,6 +131,10 @@ pub struct EngineUpdateInfo {
     pub installed_backend: Option<Backend>,
     /// The release the installed build was pinned to (Strata, PolyStrata), for comparison with `latest_version`.
     pub installed_release: Option<String>,
+    /// Whether `installed_release` was recorded with the build (install manifest, update record or a release-tag version),
+    /// rather than derived from the release current Plinth pins. The window shows the base build alone when this is false.
+    #[serde(default)]
+    pub installed_release_recorded: bool,
     pub latest_version: Option<String>,
     #[serde(default)]
     pub upstream_version: Option<String>,
@@ -386,6 +396,13 @@ pub struct Updater {
     pub(crate) manifest_trust: std::sync::Mutex<Option<crate::engine_manifest::Trust>>,
     /// A document a test hands in, instead of loading one.
     pub(crate) manifest_override: Option<crate::engine_manifest::Verified>,
+    /// Per-feed-file sequence watermark and embedded-key trust for Strata's publisher feed.
+    pub(crate) publisher_feed_trust: std::sync::Mutex<Option<crate::strata::publisher_feed::Trust>>,
+    /// The last verified Strata publisher feed of this updater (used by the verified package installers).
+    pub(crate) publisher_feeds: std::sync::Mutex<std::collections::BTreeMap<String, crate::strata::publisher_feed::TrustedPublisherFeed>>,
+    /// Test-only embedded-key override for signed publisher-feed fixtures.
+    #[cfg(test)]
+    pub(crate) test_publisher_feed_keys: Option<Vec<(&'static str, &'static str)>>,
     pub(crate) compat_tag: Option<String>,
     /// Disk budget given by the caller; `None` = read `PLINTH_MAX_NEW_BYTES` when needed.
     pub(crate) budget: Option<Option<plinth_runtime::budget::Budget>>,
@@ -424,6 +441,10 @@ impl Updater {
             manifest: crate::engine_manifest::TrustedCache::default(),
             manifest_trust: std::sync::Mutex::new(None),
             manifest_override: None,
+            publisher_feed_trust: std::sync::Mutex::new(None),
+            publisher_feeds: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            #[cfg(test)]
+            test_publisher_feed_keys: None,
         })
     }
 
@@ -465,6 +486,11 @@ impl Updater {
     pub fn with_github(mut self, gh: GithubClient) -> Self {
         self.gh = gh;
         self
+    }
+
+    /// The official GitHub API limit currently remembered from this client's quota (token or anonymous).
+    pub fn rate_limit_notice(&self) -> Option<RateLimitNotice> {
+        self.gh.rate_limit_notice()
     }
 
     /// Uses this document instead of loading one in the legacy [`Self::signed_manifest`] DTO. This is a test-only /
@@ -532,6 +558,24 @@ impl Updater {
         }
     }
 
+    pub(crate) fn remember_publisher_feed(&self, feed_file: &str, feed: &crate::strata::publisher_feed::TrustedPublisherFeed) {
+        self.publisher_feeds.lock().unwrap_or_else(|p| p.into_inner()).insert(feed_file.to_string(), feed.clone());
+    }
+
+    /// The last verified publisher feed for a feed file.
+    pub fn verified_publisher_feed(&self, feed_file: &str) -> Option<crate::strata::publisher_feed::TrustedPublisherFeed> {
+        self.publisher_feeds.lock().unwrap_or_else(|p| p.into_inner()).get(feed_file).cloned()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_publisher_feed_keys(
+        mut self,
+        keys: &[(&'static str, &'static str)],
+    ) -> Self {
+        self.test_publisher_feed_keys = Some(keys.to_vec());
+        self
+    }
+
     pub fn library(&self) -> &Library {
         &self.lib
     }
@@ -552,6 +596,9 @@ impl Updater {
     fn clear_check_cache(&self) {
         self.manifest.clear();
         *self.converter_cache.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        // A forced/manual check starts a fresh round: a locally cooled official primary quota may be
+        // probed once against the free `/rate_limit` endpoint for the key that is actually used.
+        self.gh.begin_manual_refresh();
     }
 
     // ---- checking ------------------------------------------------------------------------
@@ -560,7 +607,18 @@ impl Updater {
     /// problem is written into the entry. NInfer is used in place and is not part of the update list.
     pub fn check_all(&self, force: bool) -> Vec<EngineUpdateInfo> {
         if force { self.clear_check_cache(); }
-        EngineId::ALL.iter().filter(|e| **e != EngineId::Ninfer).map(|e| self.check_one(*e, force)).collect()
+        EngineId::ALL.iter().filter(|e| **e != EngineId::Ninfer && **e != EngineId::Kvmem).map(|e| self.check_one(*e, force)).collect()
+    }
+
+    /// Like [`check_all`](Self::check_all), but the optional community Basalt-Ada build is checked
+    /// only on Ada (RTX 40) cards: other cards never query its repository.
+    pub fn check_all_for_hardware(&self, hw: &crate::hardware::HardwareFacts, force: bool) -> Vec<EngineUpdateInfo> {
+        if force { self.clear_check_cache(); }
+        let ada = crate::recommend::is_ada(hw);
+        EngineId::ALL.iter()
+            .filter(|e| **e != EngineId::Ninfer && **e != EngineId::Kvmem && (**e != EngineId::BasaltAda || ada))
+            .map(|e| self.check_one(*e, force))
+            .collect()
     }
 
     pub fn check(&self, engine: EngineId, force: bool) -> EngineUpdateInfo {
@@ -578,6 +636,8 @@ impl Updater {
     fn blank(&self, engine: EngineId) -> EngineUpdateInfo {
         let (support, note) = if engine == EngineId::Ninfer {
             (UpdateSupport::ManualImportOnly, Some("NInfer is used in place from your existing folder and is not downloaded or updated by Plinth.".into()))
+        } else if engine == EngineId::Kvmem {
+            (UpdateSupport::ManualImportOnly, Some("KVMem v0.20.poly2 is an independent kvmem/kvmem distribution imported in place from your unpacked package and is not downloaded or updated by Plinth.".into()))
         } else {
             (UpdateSupport::Automatic, None::<String>)
         };
@@ -589,6 +649,7 @@ impl Updater {
             installed_version: None,
             installed_backend: None,
             installed_release: None,
+            installed_release_recorded: false,
             latest_version: None,
             upstream_version: None,
             blocked: None,
@@ -944,11 +1005,27 @@ fn engine_asset_matches(engine: EngineId, name: &str) -> bool {
             _ => name.starts_with("strata-poly-windows-x64-") && name.ends_with(".zip") && !name.contains("-hip-"),
         },
         EngineId::Basalt => match HostPlatform::host() {
-            HostPlatform::Linux => name.starts_with("basalt-") && name.ends_with("-linux-x64.tar.gz"),
-            _ => name.starts_with("basalt-") && name.ends_with("-windows-x64.zip"),
+            HostPlatform::Linux => name.starts_with("basalt-") && !name.contains("-ada.")
+                    && name.ends_with("-linux-x64.tar.gz"),
+            _ => { name.starts_with("basalt-") && !name.contains("-ada.")
+                    && name.ends_with("-windows-x64.zip")
+            }
+        },
+        EngineId::BasaltAda => match HostPlatform::host() {
+            HostPlatform::Linux => {
+                name.starts_with("basalt-v")
+                    && name.contains("-ada.")
+                    && name.ends_with("-linux-x64.tar.gz")
+            }
+            _ => {
+                name.starts_with("basalt-v")
+                    && name.contains("-ada.")
+                    && name.ends_with("-windows-x64.zip")
+            }
         },
         EngineId::LlamaCpp => false,
         EngineId::Ninfer => false,
+        EngineId::Kvmem => false,
     }
 }
 

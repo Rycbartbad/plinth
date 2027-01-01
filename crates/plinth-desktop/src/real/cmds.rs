@@ -226,16 +226,14 @@ pub async fn library_remove(app: A<'_>, req: RemoveReq) -> R<Value> {
 
 #[tauri::command]
 pub async fn pick_folder(handle: AppHandle) -> Option<String> {
-    use tauri_plugin_dialog::DialogExt;
-    handle.dialog().file().set_title(crate::i18n::tr("dialog.pick_folder", &[])).blocking_pick_folder().map(|p| p.to_string())
+    crate::file_window::file_window(&handle, crate::i18n::tr("dialog.pick_folder", &[])).blocking_pick_folder().map(|p| p.to_string())
 }
 
 /// Choose the PLE table file yourself (issue #62): the GGUF that holds `per_layer_token_embd.weight`,
 /// usually the last shard of a multi-shard model. The caller validates it before using it.
 #[tauri::command]
 pub async fn pick_ple_file(handle: AppHandle) -> Option<String> {
-    use tauri_plugin_dialog::DialogExt;
-    handle.dialog().file().set_title(crate::i18n::tr("dialog.pick_ple_file", &[])).add_filter(crate::i18n::tr("dialog.gguf_filter", &[]), &["gguf"]).blocking_pick_file().map(|p| p.to_string())
+    crate::file_window::file_window(&handle, crate::i18n::tr("dialog.pick_ple_file", &[])).add_filter(crate::i18n::tr("dialog.gguf_filter", &[]), &["gguf"]).blocking_pick_file().map(|p| p.to_string())
 }
 
 #[derive(Deserialize)]
@@ -680,7 +678,15 @@ pub(super) fn parse_start_build(engine: &str, file: &str, build: Option<&str>) -
         None => Ok(None),
         Some(text) => {
             let id = engine.parse::<plinth_engines::EngineId>().ok()
-                .or_else(|| super::native_hub::engine(file))
+                .or_else(|| {
+                    let pack = super::native_hub::engine(file)?;
+                    if pack.is_basalt_family() {
+                        let facts = plinth_engines::hardware::HardwareFacts::probe_without_processes().facts;
+                        Some(super::native_hub::engine_for(file, &facts).unwrap_or(pack))
+                    } else {
+                        Some(pack)
+                    }
+                })
                 .unwrap_or(plinth_engines::EngineId::LlamaCpp);
             plinth_engines::engine_build::parse_build_ref(id, text)
                 .map(Some)
@@ -817,6 +823,26 @@ pub async fn instance_create(handle: AppHandle, app: A<'_>, req: InstanceCreateR
 #[derive(Deserialize)]
 pub struct AliasReq {
     alias: String,
+}
+
+#[derive(Deserialize)]
+pub struct InstanceNewReq {
+    name: String,
+    /// A library model id, as the model library lists it.
+    model: String,
+    engine: String,
+    context: Option<u32>,
+}
+
+/// New model setup from the screen: pick a model and an engine, name it. Like `instance_create`, it never starts it.
+#[tauri::command]
+pub async fn instance_new(handle: AppHandle, app: A<'_>, req: InstanceNewReq) -> R<Value> {
+    let app = app.inner().clone();
+    let _write = app.begin_write()?;
+    let layer = instances::ensure(&app, &handle).await.map_err(|u| u.plain())?;
+    let out = instances::create_from_model(&layer, &req.name, &req.model, &req.engine, req.context).await.map_err(|u| u.plain())?;
+    app.log(&handle, "info", "instances", format!("Instance {} created", out["instance"]["alias"].as_str().unwrap_or("?")));
+    Ok(out)
 }
 
 /// Remove a stopped definition. Refused with `instance_running` while it runs: Plinth never stops an instance in
@@ -1076,70 +1102,6 @@ pub async fn gateway_status(app: A<'_>) -> R<Value> {
     Ok(app.gateway_status_json().await)
 }
 
-// Use the host-owned main WebView turn instance created by the lifecycle plugin. The renderer never supplies a
-// Window/owner identity, URL or key; the native confirmation shows the exact snapshot before the one POST.
-#[cfg(all(windows, not(test)))]
-fn current_turn_host(handle: &AppHandle) -> Result<super::byok::turn::TurnInstance<super::byok::turn::NativePresenter>, String> {
-    use tauri::Manager as _;
-    let host = handle.try_state::<super::byok::TurnHostState>().ok_or_else(|| super::byok::CALLER_UNVERIFIED.to_string())?;
-    host.current().ok_or_else(|| super::byok::CALLER_UNVERIFIED.to_string())
-}
-
-#[tauri::command]
-pub async fn byok_prepare_turn(handle: AppHandle, req: super::byok::Draft) -> R<String> {
-    #[cfg(all(windows, not(test)))]
-    {
-        let instance = current_turn_host(&handle)?;
-        let abandon = instance.clone();
-        let id = tokio::task::spawn_blocking(move || instance.prepare(req))
-            .await.map_err(|_| "byok_request_failed".to_string())?
-            .map_err(String::from)?;
-        let expired = id.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-            let _ = abandon.expire(&expired);
-        });
-        return Ok(id);
-    }
-    #[cfg(any(not(windows), test))]
-    {
-        let _ = (handle, req);
-        Err("byok_unavailable".into())
-    }
-}
-
-#[tauri::command]
-pub async fn byok_cancel_turn(handle: AppHandle, req: super::byok::Ticket) -> R<bool> {
-    #[cfg(all(windows, not(test)))]
-    {
-        let instance = current_turn_host(&handle)?;
-        return tokio::task::spawn_blocking(move || instance.cancel(&req.id))
-            .await.map_err(|_| "byok_request_failed".to_string())?
-            .map_err(String::from);
-    }
-    #[cfg(any(not(windows), test))]
-    {
-        let _ = (handle, req);
-        Err("byok_unavailable".into())
-    }
-}
-
-#[tauri::command]
-pub async fn byok_review_turn(handle: AppHandle, req: super::byok::Ticket) -> R<String> {
-    #[cfg(all(windows, not(test)))]
-    {
-        let instance = current_turn_host(&handle)?;
-        return tokio::task::spawn_blocking(move || instance.review(&req.id))
-            .await.map_err(|_| "byok_request_failed".to_string())?
-            .map_err(String::from);
-    }
-    #[cfg(any(not(windows), test))]
-    {
-        let _ = (handle, req);
-        Err("byok_unavailable".into())
-    }
-}
-
 #[tauri::command]
 pub async fn byok_get() -> R<Option<super::byok::Profile>> {
     super::byok::current().map_err(String::from)
@@ -1148,11 +1110,6 @@ pub async fn byok_get() -> R<Option<super::byok::Profile>> {
 #[tauri::command]
 pub async fn byok_save(req: super::byok::Save) -> R<super::byok::Profile> {
     super::byok::replace(req).map_err(String::from)
-}
-
-#[tauri::command]
-pub async fn byok_check_target(req: super::byok::KeyRef) -> R<super::byok::Profile> {
-    super::byok::check_target(req).map_err(String::from)
 }
 
 #[tauri::command]
@@ -1289,24 +1246,6 @@ fn read_logs_tail(app: &App, n: usize) -> Vec<LogLine> {
     out.into_iter().skip(skip).collect()
 }
 
-#[derive(Deserialize)]
-pub struct ChatReq {
-    messages: Vec<Value>,
-    summary_tokens: Option<u32>,
-}
-
-#[tauri::command]
-pub fn chat_send(handle: AppHandle, app: A<'_>, req: ChatReq) -> String {
-    let app = app.inner().clone();
-    let id = app.next_id("chat");
-    // Registered before the spawn (issue #83): a stop or clear that lands while the command is still returning
-    // already finds the id in the set, so the stream is dropped at its first cancel check instead of running on.
-    app.chat_cancel.lock().unwrap().remove(&id);
-    let i = id.clone();
-    tauri::async_runtime::spawn(async move { chat::run_chat(app, handle, i, req.messages, req.summary_tokens).await });
-    id
-}
-
 /// What the chat composer may attach (issue #239): whether the running model can see, so the page can refuse a picture
 /// before it is read and name the model in the sentence.
 ///
@@ -1318,9 +1257,17 @@ pub async fn chat_capabilities(app: A<'_>) -> R<Value> {
     let app = app.inner().clone();
     let inst = app.instance.lock().unwrap().clone();
     if inst.state != "running" {
-        return Ok(json!({ "vision": false, "multimodal": Value::Null, "run_vision": Value::Null, "model": inst.name, "file": inst.file }));
+        return Ok(json!({
+            "vision": false,
+            "multimodal": Value::Null,
+            "run_vision": Value::Null,
+            "model": inst.name,
+            "file": inst.file,
+            "tools": { "supported": Value::Null, "why": "not_reported" },
+        }));
     }
     let facts = chat::run_facts(&app, &inst).await;
+    let supported = chat::template_supports_tools(&inst).await;
     Ok(json!({
         "vision": facts.images,
         "multimodal": facts.state.as_ref().map(|s| serde_json::to_value(s).unwrap_or(Value::Null)).unwrap_or(Value::Null),
@@ -1328,6 +1275,7 @@ pub async fn chat_capabilities(app: A<'_>) -> R<Value> {
         "run_vision": serde_json::to_value(facts.run).unwrap_or(Value::Null),
         "model": inst.name,
         "file": inst.file,
+        "tools": { "supported": supported, "why": if supported.is_some() { "chat_template" } else { "not_reported" } },
     }))
 }
 
@@ -1338,9 +1286,8 @@ pub struct IdReq {
 
 #[tauri::command]
 pub fn chat_cancel(app: A<'_>, req: IdReq) {
-    // Idempotent (issue #83): a cancel for an id nobody has registered yet is kept, so a stop pressed before
-    // chat_send returned still cancels the stream at its first check.
-    app.chat_cancel.lock().unwrap().insert(req.id);
+    // a turn is known from before its task begins, so there is nothing to keep for later
+    app.chats.stop(&req.id);
 }
 
 /// Same as the tray's "Quit": stops the running model, closes the gateway, exits. (The window's close button only hides the window.)

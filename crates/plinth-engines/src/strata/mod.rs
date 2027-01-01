@@ -22,6 +22,7 @@ pub mod inkling_preview;
 pub mod package_host;
 pub mod package_policy;
 pub mod packages;
+pub mod publisher_feed;
 
 use crate::adapter::{EngineAdapter, Progress};
 use crate::control::{self, ControlConfig, PyEnv};
@@ -768,7 +769,7 @@ impl StrataAdapter {
                 }
                 if let Some(required) = &info.min_runtime {
                     let actual = components.get("release_json").and_then(|p| control::control_version_from_release(p))
-                        .or_else(|| components.get("control_dir").and_then(|d| control::control_version_from_release(&d.join("BUNDLE.json"))));
+                        .or_else(|| components.get("control_dir").and_then(|d| control::control_version_from_dir(d)));
                     if let Err(why) = check_control_requirement(required, actual.as_deref(), &format!("Strata {} ({})", info.version, info.shape.label())) {
                         if !rejected.iter().any(|r| r.root == dir) {
                             rejected.push(RejectedBuild {
@@ -783,7 +784,7 @@ impl StrataAdapter {
                     }
                 }
                 let mut missing: Vec<String> = Vec::new();
-                for (k, what) in [("python", "Python interpreter (--python)"), ("control_dir", "control server folder (--control, the Strata terminal folder with serve/server.py)"), ("release_json", "release.json of the control folder (docs/data/release.json or BUNDLE.json)")] {
+                for (k, what) in [("python", "Python interpreter (--python)"), ("control_dir", "control server folder (--control, the Strata terminal folder with serve/server.py)"), ("release_json", "release file of the control folder (docs/data/release.json, BUNDLE.json or VERSION)")] {
                     if !components.contains_key(k) {
                         missing.push(what.to_string());
                     }
@@ -1334,7 +1335,7 @@ pub(crate) fn build_control_version(build: &InstalledBuild) -> Option<String> {
         return Some(v);
     }
     build.components.get("control_dir").and_then(|dir| {
-        crate::control::control_version_from_release(&dir.join("BUNDLE.json"))
+        crate::control::control_version_from_dir(dir)
             .or_else(|| crate::control::control_version_from_release(&dir.join("docs").join("data").join("release.json")))
     })
 }
@@ -2033,7 +2034,7 @@ impl EngineAdapter for StrataAdapter {
         let required = manifest_min_runtime_of(&found.root, &found.server_exe).map_err(Error::Unsupported)?;
         if let Some(required) = &required {
             let actual = found.components.get("release_json").and_then(|p| control::control_version_from_release(p))
-                .or_else(|| found.components.get("control_dir").and_then(|d| control::control_version_from_release(&d.join("BUNDLE.json"))));
+                .or_else(|| found.components.get("control_dir").and_then(|d| control::control_version_from_dir(d)));
             check_control_requirement(required, actual.as_deref(), &format!("Strata {} ({})", found.version, found.backend.as_str()))
                 .map_err(|why| Error::Unsupported(format!("The Strata engine folder {} failed validation: {why}. Nothing was changed.", found.root.display())))?;
         }
@@ -2955,7 +2956,7 @@ mod tests {
     #[test]
     fn one_chosen_card_is_named_by_both_launch_paths() {
         use crate::hardware::{Devices, GpuFacts, GpuVendor};
-        let card = |name: &str, vendor, mib| GpuFacts { name: name.into(), vendor, vram_total_mib: mib, vram_free_mib: Some(mib), compute_capability: None, driver_version: None };
+        let card = |name: &str, vendor, mib| GpuFacts { name: name.into(), vendor, vram_total_mib: mib, vram_free_mib: Some(mib), compute_capability: None, driver_version: None, uuid: None };
         let hw = HardwareFacts { gpus: vec![card("small", GpuVendor::Nvidia, 8192), card("big", GpuVendor::Nvidia, 24576)], ram_total_bytes: 32 << 30, ram_free_bytes: None };
         // a person names the second card: both routes are told that number, not "0"
         let mut opts = LaunchOptions::default();
@@ -2992,14 +2993,14 @@ mod tests {
     /// Two NVIDIA cards of two architectures, listed in the probe's order (the smaller, older one first).
     fn two_card_pc() -> HardwareFacts {
         use crate::hardware::{GpuFacts, GpuVendor};
-        let card = |name: &str, mib: u64, free: u64, cc| GpuFacts { name: name.into(), vendor: GpuVendor::Nvidia, vram_total_mib: mib, vram_free_mib: Some(free), compute_capability: Some(cc), driver_version: None };
+        let card = |name: &str, mib: u64, free: u64, cc| GpuFacts { name: name.into(), vendor: GpuVendor::Nvidia, vram_total_mib: mib, vram_free_mib: Some(free), compute_capability: Some(cc), driver_version: None, uuid: None };
         HardwareFacts { gpus: vec![card("RTX 4060", 8192, 7000, (8, 9)), card("RTX 5080", 16303, 15000, (12, 0))], ram_total_bytes: 32 << 30, ram_free_bytes: Some(20 << 30) }
     }
 
     /// Three NVIDIA cards of one architecture, in the probe's order.
     fn three_flat_cards() -> HardwareFacts {
         use crate::hardware::{GpuFacts, GpuVendor};
-        let card = |name: &str, mib: u64, free: u64| GpuFacts { name: name.into(), vendor: GpuVendor::Nvidia, vram_total_mib: mib, vram_free_mib: Some(free), compute_capability: Some((8, 9)), driver_version: None };
+        let card = |name: &str, mib: u64, free: u64| GpuFacts { name: name.into(), vendor: GpuVendor::Nvidia, vram_total_mib: mib, vram_free_mib: Some(free), compute_capability: Some((8, 9)), driver_version: None, uuid: None };
         HardwareFacts {
             gpus: vec![card("card A", 8192, 7000), card("card B", 12288, 11000), card("card C", 16303, 15000)],
             ram_total_bytes: 64 << 30,
@@ -3010,7 +3011,7 @@ mod tests {
     /// Three AMD cards of one architecture, in the probe's order: the HIP build's own vendor ordinals are 0,1,2.
     fn three_amd_cards() -> HardwareFacts {
         use crate::hardware::{GpuFacts, GpuVendor};
-        let card = |name: &str, mib: u64, free: u64| GpuFacts { name: name.into(), vendor: GpuVendor::Amd, vram_total_mib: mib, vram_free_mib: Some(free), compute_capability: Some((11, 0)), driver_version: None };
+        let card = |name: &str, mib: u64, free: u64| GpuFacts { name: name.into(), vendor: GpuVendor::Amd, vram_total_mib: mib, vram_free_mib: Some(free), compute_capability: Some((11, 0)), driver_version: None, uuid: None };
         HardwareFacts {
             gpus: vec![card("RX 7600", 8192, 7000), card("RX 7800 XT", 16384, 15000), card("RX 7900 XTX", 24576, 22000)],
             ram_total_bytes: 64 << 30,
@@ -3021,7 +3022,7 @@ mod tests {
     /// Two Intel Arc cards: the SYCL build's Level Zero ordinals are 0 and 1.
     fn two_intel_cards() -> HardwareFacts {
         use crate::hardware::{GpuFacts, GpuVendor};
-        let card = |name: &str, mib: u64, free: u64| GpuFacts { name: name.into(), vendor: GpuVendor::Intel, vram_total_mib: mib, vram_free_mib: Some(free), compute_capability: None, driver_version: None };
+        let card = |name: &str, mib: u64, free: u64| GpuFacts { name: name.into(), vendor: GpuVendor::Intel, vram_total_mib: mib, vram_free_mib: Some(free), compute_capability: None, driver_version: None, uuid: None };
         HardwareFacts { gpus: vec![card("Arc A770", 16384, 15000), card("Arc B580", 12288, 11000)], ram_total_bytes: 32 << 30, ram_free_bytes: Some(20 << 30) }
     }
 
@@ -3297,7 +3298,7 @@ mod tests {
     #[test]
     fn three_cards_with_two_chosen_name_only_the_pair_and_never_the_third() {
         use crate::hardware::{Devices, GpuFacts, GpuVendor};
-        let card = |name: &str, mib: u64, free: u64| GpuFacts { name: name.into(), vendor: GpuVendor::Nvidia, vram_total_mib: mib, vram_free_mib: Some(free), compute_capability: Some((8, 9)), driver_version: None };
+        let card = |name: &str, mib: u64, free: u64| GpuFacts { name: name.into(), vendor: GpuVendor::Nvidia, vram_total_mib: mib, vram_free_mib: Some(free), compute_capability: Some((8, 9)), driver_version: None, uuid: None };
         let hw = HardwareFacts {
             gpus: vec![card("card A", 8192, 7000), card("card B", 12288, 11000), card("card C", 16303, 15000)],
             ram_total_bytes: 64 << 30,
@@ -3778,7 +3779,7 @@ mod tests {
         assert!(!s.reasons.iter().any(|r| r.contains("\"llama\"")), "{:?}", s.reasons);
         assert!(s.warnings[0].contains("Only verified with Qwen4-35B-A3B") && s.warnings[0].contains("llama"), "{:?}", s.warnings);
         // on a PC that passes the gate, the engine is offered for the same file
-        let gpu = crate::hardware::GpuFacts { name: "RTX 5070 Ti".into(), vendor: crate::hardware::GpuVendor::Nvidia, vram_total_mib: 16303, vram_free_mib: None, compute_capability: Some((12, 0)), driver_version: Some("621.40".into()) };
+        let gpu = crate::hardware::GpuFacts { name: "RTX 5070 Ti".into(), vendor: crate::hardware::GpuVendor::Nvidia, vram_total_mib: 16303, vram_free_mib: None, compute_capability: Some((12, 0)), driver_version: Some("621.40".into()), uuid: None };
         let hw = HardwareFacts { gpus: vec![gpu], ram_total_bytes: 32 << 30, ram_free_bytes: None };
         let s = a.probe_model(&m, &hw);
         assert_ne!(s.level, SupportLevel::Unsupported, "{:?}", s.reasons);
@@ -4368,6 +4369,41 @@ mod tests {
         assert_eq!(b.components["control_dir"], ctl);
         assert!(b.components["python"].is_file());
         assert!(b.server_exe.ends_with("strata.exe"));
+    }
+
+    /// 0.1.95+ Terminal/Control bundles have root VERSION + COMMIT instead of BUNDLE.json; scanning, min_runtime
+    /// validation and import must all read the version from VERSION and record that file.
+    #[test]
+    fn a_new_format_terminal_install_is_found_and_imported_with_version_file() {
+        let t = tempfile::tempdir().unwrap();
+        let data = t.path().join("Strata");
+        let dir = upstream_folder_version(&data.join("components/engine/0.1.96-windows-x86_64-cuda-cuda12"), "0.1.96");
+        let manifest_path = dir.join("engine-component.json");
+        let mut manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+        manifest["min_runtime"] = serde_json::json!("0.1.96");
+        std::fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        let ctl = data.join("terminal").join("0.2.44");
+        std::fs::create_dir_all(ctl.join("serve")).unwrap();
+        std::fs::create_dir_all(ctl.join("tools")).unwrap();
+        std::fs::write(ctl.join("serve/server.py"), b"x").unwrap();
+        std::fs::write(ctl.join("tools/strata_tokenizer.py"), b"x").unwrap();
+        let py = crate::install::control_python(&ctl);
+        std::fs::create_dir_all(py.parent().unwrap()).unwrap();
+        std::fs::write(&py, b"py").unwrap();
+        std::fs::write(ctl.join("VERSION"), b"0.1.96\n").unwrap();
+        std::fs::write(ctl.join("COMMIT"), b"abc\n").unwrap();
+        let a = StrataAdapter::new(Library::new(t.path().join("lib"))).with_scan_dir(&data, "a folder you added");
+        let found = a.discover_existing();
+        assert_eq!(found.len(), 1, "{found:?} rejected={:?}", a.discover_rejected());
+        let f = &found[0];
+        assert_eq!(f.components["control_dir"], ctl);
+        assert_eq!(f.components["release_json"], ctl.join("VERSION"));
+        assert!(f.missing.is_empty(), "{:?}", f.missing);
+        let b = a.import(f, &crate::adapter::NoProgress).unwrap();
+        assert_eq!(b.components["control_dir"], ctl);
+        assert_eq!(b.components["release_json"], ctl.join("VERSION"));
+        assert_eq!(build_control_version(&b).as_deref(), Some("0.1.96"));
+        assert_eq!(StrataAdapter::control_version_of(&b).unwrap(), "strata-control 0.1.96");
     }
 
     #[test]

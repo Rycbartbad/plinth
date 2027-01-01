@@ -18,17 +18,54 @@ pub enum EngineId {
     Strata,
     Polystrata,
     Basalt,
+    /// The community Basalt-Ada fork (KurrynDev13/Basalt-Ada) for NVIDIA Ada cards (RTX 40,
+    /// compute capability 8.9). A separate engine id, package folder, active pointer, derived
+    /// cache and update chain from the official Basalt build.
+    BasaltAda,
+    /// KVMem's own Windows package distribution (kvmem/kvmem v0.20.poly2, a separate build of
+    /// PolyStrata v0.2.20-poly.13). Kept apart from ordinary PolyStrata's builds, active pointer,
+    /// run folders, caches and update slots.
+    Kvmem,
 }
 
 impl EngineId {
-    pub const ALL: [EngineId; 5] = [EngineId::LlamaCpp, EngineId::Ninfer, EngineId::Strata, EngineId::Polystrata, EngineId::Basalt];
+    pub const ALL: [EngineId; 7] = [EngineId::LlamaCpp, EngineId::Ninfer, EngineId::Strata, EngineId::Polystrata, EngineId::Basalt, EngineId::BasaltAda,
+        EngineId::Kvmem];
 
+    /// Official Basalt and the community Basalt-Ada fork share the `.basalt` format, the server
+    /// protocol and the generated config, so the adapter code is shared; identity, folders,
+    /// updates and card gates stay separate.
+    pub fn is_basalt_family(self) -> bool {
+        matches!(self, EngineId::Basalt | EngineId::BasaltAda)
+    }
+
+    /// The canonical engine of a native pack format. `.basalt` is shared by official Basalt and
+    /// the optional community Basalt-Ada build; use [`for_native_pack_on`](Self::for_native_pack_on)
+    /// to choose the default reader for the hardware.
     pub fn for_native_pack(path: &Path) -> Option<Self> {
         let ext = path.extension()?.to_str()?;
         if ext.eq_ignore_ascii_case("ninfer") { Some(Self::Ninfer) }
         else if ext.eq_ignore_ascii_case("strata") { Some(Self::Strata) }
         else if ext.eq_ignore_ascii_case("basalt") { Some(Self::Basalt) }
         else { None }
+    }
+
+    /// The default reader for a native pack on this hardware. Both Basalt builds read `.basalt`,
+    /// so Ada cards default to Basalt-Ada and other cards to official Basalt; a user's explicit
+    /// choice between the two is handled by the caller.
+    pub fn for_native_pack_on(path: &Path, hw: &crate::hardware::HardwareFacts) -> Option<Self> {
+        let id = Self::for_native_pack(path)?;
+        if id == Self::Basalt {
+            let ada = hw.primary_gpu().is_some_and(|g| {
+                g.vendor == crate::hardware::GpuVendor::Nvidia
+                    && g.compute_capability
+                        .is_some_and(|(major, minor)| major == 8 && minor == 9)
+            });
+            if ada {
+                return Some(Self::BasaltAda);
+            }
+        }
+        Some(id)
     }
 
     pub fn as_str(self) -> &'static str {
@@ -38,6 +75,8 @@ impl EngineId {
             EngineId::Strata => "strata",
             EngineId::Polystrata => "polystrata",
             EngineId::Basalt => "basalt",
+            EngineId::BasaltAda => "basalt_ada",
+            EngineId::Kvmem => "kvmem",
         }
     }
 
@@ -48,6 +87,8 @@ impl EngineId {
             EngineId::Strata => "Strata",
             EngineId::Polystrata => "PolyStrata",
             EngineId::Basalt => "Basalt",
+            EngineId::BasaltAda => "Basalt-Ada",
+            EngineId::Kvmem => "KVMem",
         }
     }
 }
@@ -67,7 +108,9 @@ impl FromStr for EngineId {
             "strata" => Ok(EngineId::Strata),
             "polystrata" => Ok(EngineId::Polystrata),
             "basalt" => Ok(EngineId::Basalt),
-            other => Err(format!("unknown engine {other:?}; expected llama_cpp, ninfer, strata, polystrata or basalt")),
+            "basalt_ada" => Ok(EngineId::BasaltAda),
+            "kvmem" | "kvmem_polystrata" => Ok(EngineId::Kvmem),
+            other => Err(format!("unknown engine {other:?}; expected llama_cpp, ninfer, strata, polystrata, basalt, basalt_ada or kvmem")),
         }
     }
 }
@@ -396,7 +439,7 @@ impl ModelFiles {
         match EngineId::for_native_pack(path) {
             Some(EngineId::Ninfer) => crate::ninfer::model_files(path),
             Some(EngineId::Strata) => crate::strata::native_model(path),
-            Some(EngineId::Basalt) => crate::basalt::native_pack::model_files(path),
+            Some(EngineId::Basalt | EngineId::BasaltAda) => crate::basalt::native_pack::model_files(path),
             _ => Self::from_gguf(path),
         }
     }
@@ -690,10 +733,18 @@ impl CacheType {
         }
     }
 
-    /// The engine's own word for this precision: PolyStrata has its own spelling, every other engine takes
-    /// [`Self::strata_word`].
+    /// The engine's own word for this precision: PolyStrata has its own spelling, KVMem's
+    /// wrapper takes `f16`/`q8_0`, and every other engine takes [`Self::strata_word`].
     pub fn engine_word(self, engine: EngineId) -> &'static str {
-        if engine == EngineId::Polystrata { self.poly_word() } else { self.strata_word() }
+        match engine {
+            EngineId::Polystrata => self.poly_word(),
+            EngineId::Kvmem => match self {
+                CacheType::F16 => "f16",
+                CacheType::Q8_0 => "q8_0",
+                other => other.as_str(),
+            },
+            _ => self.strata_word(),
+        }
     }
 
     /// Whether this engine has this format at all. `nvfp4` is PolyStrata's: its engine decides for itself whether the model and
@@ -706,7 +757,7 @@ impl CacheType {
     /// refuses a precision for lack of evidence. `nvfp4` is offered for Basalt (issue #279).
     pub fn check_for(self, engine: EngineId) -> std::result::Result<(), String> {
         match (self, engine) {
-            (CacheType::Nvfp4, EngineId::Polystrata) | (CacheType::Nvfp4, EngineId::Basalt) => Ok(()),
+            (CacheType::Nvfp4, EngineId::Polystrata) | (CacheType::Nvfp4, EngineId::Basalt) | (CacheType::Nvfp4, EngineId::BasaltAda) => Ok(()),
             (CacheType::Nvfp4, _) => Err(format!(
                 "{} has no nvfp4 conversation memory: `nvfp4` is PolyStrata's own cache format (its `--kv nvfp4`, Qwen4 on an NVIDIA CUDA SM80+ GPU, which the engine checks itself). Choose f16, q8_0 or q4_0 for {}.",
                 engine.label(),
@@ -1383,11 +1434,14 @@ impl Tuning {
             (EngineId::Strata, true) => &["cache_type", "vram_reserve_mib", "devices"],
             (EngineId::Strata, false) => &["cache_type", "vram_reserve_mib", "ram_keep_gib", "pool_workers", "prefill", "conversation_cache_mib", "devices", "mmap_experts", "vision_gpu", "vision_max_tokens"],
             (EngineId::Polystrata, _) => &["cache_type", "threads", "vram_reserve_mib", "conversation_cache_mib", "drafting", "devices"],
+            // KVMem's reviewed launcher takes its own KV token pair, cache precision, prefill,
+            // VRAM reserve and one-card selection. Nothing else is silently invented as a flag.
+            (EngineId::Kvmem, _) => &["cache_type", "vram_reserve_mib", "prefill", "devices"],
             // Basalt's generated config has a `kv` key of its own, so the precision is a choice there too (issue #279);
             // what it may write is judged by `crate::kvsupport` from the build, the pack and the launch. The request-slot
             // count (`max-running`, `parallel` on v0.6.2) is the one instance's concurrency, so it is the same control the
             // other engines take; Plinth writes it only when the person set it.
-            (EngineId::Basalt, _) => &[
+            (EngineId::Basalt | EngineId::BasaltAda, _) => &[
                 "cache_type", "devices", "parallel",
                 "resident_experts", "resident_budget_gib", "checkpoint_pool_mib", "fit_max_tokens", "spec",
             ],
@@ -1695,6 +1749,10 @@ pub struct LaunchSpec {
     pub command: PathBuf,
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
+    /// When true the child starts with an empty environment and receives only `env` (plus OS
+    /// essentials every caller must put there explicitly). Existing engines leave this false.
+    #[serde(default)]
+    pub env_clear: bool,
     pub cwd: PathBuf,
     pub endpoint: Endpoint,
     /// Small files the engine needs next to its command line (for example the JSON run config of
@@ -1741,6 +1799,7 @@ impl LaunchSpec {
             command: PathBuf::from(sub(&self.command.to_string_lossy())),
             args: self.args.iter().map(|a| sub(a)).collect(),
             env: self.env.iter().map(|(k, v)| (k.clone(), sub(v))).collect(),
+            env_clear: self.env_clear,
             cwd: PathBuf::from(sub(&self.cwd.to_string_lossy())),
             endpoint: self.endpoint.clone(),
             // Inside a .json file a path needs its backslashes doubled.
@@ -1769,8 +1828,13 @@ impl LaunchSpec {
         s
     }
 
-    /// A `.bat` that reproduces the launch.
+    /// A `.bat` that reproduces the launch, or a non-executable notice when the launch requires a cleared
+    /// environment: a batch file's `set` commands cannot remove inherited variables (for example `PYTHONPATH`,
+    /// `PYTHONHOME` or `CUDA_VISIBLE_DEVICES`), so no runnable reproduction is exported for those specs.
     pub fn to_bat(&self) -> String {
+        if self.env_clear {
+            return non_executable_batch_note(self.engine.label(), self.endpoint.port);
+        }
         let mut out = String::from("@echo off\r\n");
         out.push_str(&format!("rem Plinth launch: {} on port {}\r\n", self.engine.label(), self.endpoint.port));
         out.push_str(&format!("cd /d {}\r\n", quote_cmd(&self.cwd.to_string_lossy())));
@@ -1781,6 +1845,17 @@ impl LaunchSpec {
         out.push_str("\r\n");
         out
     }
+}
+
+/// The only batch content written for a launch that requires a cleared environment. It contains remarks only, so
+/// running it cannot start an engine with inherited variables; Plinth's managed start still performs the real
+/// cleared-environment launch.
+pub(crate) fn non_executable_batch_note(engine: &str, port: u16) -> String {
+    format!(
+        "rem Plinth launch: {engine} on port {port}\r\n\
+         rem This start clears inherited environment variables; this .bat cannot reproduce that isolation.\r\n\
+         rem This batch is intentionally non-executable and launches no engine; use Plinth's managed start instead.\r\n"
+    )
 }
 
 /// Quotes one argument for `cmd.exe` / the MSVC argv parser. Plain words pass through unchanged.
@@ -1992,6 +2067,18 @@ pub mod extra_args {
         "--model", "--pack", "--native", "--native-dense-gguf", "--ple-gguf", "--expert-profile", "--device", "--gpu", "--vision",
     ];
     const POLYSTRATA_OWNED: &[&str] = &["--model", "--device", "--gpu"];
+    /// KVMem starts through its own wrapper. Host-owned addresses, paths, identity and memory
+    /// settings cannot be overridden through extra arguments; inference arguments still go to
+    /// the worker after the wrapper's `--` separator.
+    const KVMEM_OWNED: &[&str] = &[
+        "--model", "--source", "--worker", "--tokenizer", "--backend", "--gpu", "--log", "--model-alias",
+        "--host", "--port", "--context", "--budget", "--reserve", "--kvmem-block-tokens", "--host-mib",
+        "--disk-path", "--disk-mib", "--prefill", "--kv-type", "--draft-method", "--mtp-drafts",
+        "--retained-sessions", "--history-reuse", "--no-history-reuse", "--concurrency", "--device",
+        "--offline", "--vram-reserve-mib", "--vision-worker", "--mmproj", "--kv", "--kvmem", "--max-context",
+        "--prompt-batch", "--window", "--lookup", "--draft-model", "--dmtp", "--dflash2", "--basinkv",
+        "--kv-resident", "--mcp-config",
+    ];
     /// NInfer's network, identity, Web UI, CORS and request-log paths belong to the launcher. Inference and memory
     /// settings stay overridable, because NInfer accepts the last value on its command line.
     const NINFER_OWNED: &[&str] = &[
@@ -2034,8 +2121,39 @@ pub mod extra_args {
             EngineId::Ninfer => NINFER_OWNED,
             EngineId::Strata => STRATA_OWNED,
             EngineId::Polystrata => POLYSTRATA_OWNED,
-            EngineId::Basalt => &[],
+            EngineId::Basalt | EngineId::BasaltAda => &[],
+            EngineId::Kvmem => KVMEM_OWNED,
         }
+    }
+
+    /// The five Basalt flags removed in v0.12.0 (replaced by `--adapter` and the config's `adapter` key).
+    pub(crate) const REMOVED_BASALT_CONTROL_VECTOR_FLAGS: &[&str] = &[
+        "--control-vector",
+        "--control-vector-scaled",
+        "--control-vector-layer-range",
+        "--cvec-mode",
+        "--cvec-dir",
+    ];
+
+    /// If `args` contains any of the control-vector flags Basalt 0.12.0 removed, the sentence telling the person before
+    /// the engine starts, pointing at `--adapter`. The arguments are never rewritten or dropped by Plinth.
+    pub(crate) fn removed_basalt_control_vector_message(args: &[String]) -> Option<String> {
+        let mut found: Vec<&str> = Vec::new();
+        for a in args {
+            let flag = a.split_once('=').map_or(a.as_str(), |(f, _)| f);
+            if let Some(name) = REMOVED_BASALT_CONTROL_VECTOR_FLAGS.iter().copied().find(|f| *f == flag) {
+                if !found.contains(&name) {
+                    found.push(name);
+                }
+            }
+        }
+        if found.is_empty() {
+            return None;
+        }
+        let list = found.iter().map(|f| format!("`{f}`")).collect::<Vec<_>>().join(", ");
+        Some(format!(
+            "Basalt 0.12.0 removed {list}: use `--adapter FILE[,scale=S][,layers=A-B][,mode=add|project][,decode-only=1|0]` (or the `adapter` key in the config) instead. Plinth did not change your extra arguments; remove or replace them yourself. Basalt is started with a generated config file (serve --config) and takes no extra arguments, so it cannot start with them."
+        ))
     }
 
     /// The extra arguments refused for `engine`, with the reason in one sentence, or `Ok(())` when the engine takes them
@@ -2047,7 +2165,10 @@ pub mod extra_args {
             return Ok(());
         }
         let label = engine.label();
-        if engine == EngineId::Basalt {
+        if engine.is_basalt_family() {
+            if let Some(message) = removed_basalt_control_vector_message(args) {
+                return Err(message);
+            }
             return Err(format!(
                 "{label} takes no extra arguments: it is started with a generated config file (serve --config), not an argument line. Use the Parameters controls for the settings Basalt reads, and remove the extra arguments from this profile"
             ));
@@ -2210,6 +2331,19 @@ mod tests {
     }
 
     #[test]
+    fn removed_control_vector_flags_point_at_adapter_without_rewriting_arguments() {
+        for flag in extra_args::REMOVED_BASALT_CONTROL_VECTOR_FLAGS {
+            let original = vec![flag.to_string(), "vector.gguf".to_string()];
+            let args = original.clone();
+            let e = check_extra_args_for(EngineId::Basalt, false, &args).unwrap_err();
+            assert!(e.contains(flag) && e.contains("--adapter") && e.contains("did not change"), "{flag}: {e}");
+            assert_eq!(args, original, "the person's arguments are kept as they are");
+        }
+        let e = check_extra_args_for(EngineId::Basalt, false, &["--cvec-mode=project".into(), "--cvec-dir".into(), "dir".into()]).unwrap_err();
+        assert!(e.contains("--cvec-mode") && e.contains("--cvec-dir") && e.contains("--adapter"), "{e}");
+    }
+
+    #[test]
     fn a_partial_tuning_changes_only_the_fields_it_names() {
         let saved = Tuning { cache_type: Some(CacheType::F16), flash_attn: Some(true), batch: Some(512), threads: Some(8), ..Default::default() };
         let mut t = saved.clone();
@@ -2277,6 +2411,7 @@ mod tests {
             command: PathBuf::from(r"D:\lib\llama-server.exe"),
             args: vec!["-m".into(), r"D:\my models\a.gguf".into()],
             env: [("FOO".to_string(), "50%".to_string())].into(),
+            env_clear: false,
             cwd: PathBuf::from(r"D:\lib"),
             endpoint: Endpoint { port: 1234, health_path: "/health".into(), alias: "a".into() },
             files: vec![],
@@ -2285,6 +2420,45 @@ mod tests {
         assert!(bat.contains("cd /d D:\\lib\r\n"));
         assert!(bat.contains("set \"FOO=50%%\""));
         assert!(bat.contains(r#"D:\lib\llama-server.exe -m "D:\my models\a.gguf""#));
+    }
+
+    #[test]
+    fn env_clear_is_opt_in_by_default_and_resolves_with_the_spec() {
+        let spec = LaunchSpec {
+            engine: EngineId::Kvmem,
+            command: PathBuf::from(r"D:\lib\python.exe"),
+            args: vec!["--log".into(), format!("{RUN_DIR}\\native.log")],
+            env: [
+                ("LOCALAPPDATA".to_string(), RUN_DIR.to_string()),
+                ("PATH".to_string(), r"C:\Windows\System32".to_string()),
+            ]
+            .into(),
+            env_clear: true,
+            cwd: PathBuf::from(RUN_DIR),
+            endpoint: Endpoint { port: 1234, health_path: "/health".into(), alias: "a".into() },
+            files: vec![],
+        };
+        let resolved = spec.resolve(Path::new(r"D:\lib\runs\r1"));
+        assert!(resolved.env_clear);
+        assert_eq!(resolved.cwd, PathBuf::from(r"D:\lib\runs\r1"));
+        assert!(resolved.args[1].contains(r"D:\lib\runs\r1"));
+        let bat = resolved.to_bat();
+        assert!(bat.contains("clears inherited environment variables"), "{bat}");
+        assert!(bat.contains("non-executable"), "{bat}");
+        assert!(bat.contains("managed start"), "{bat}");
+        assert!(
+            bat.lines().all(|line| line.starts_with("rem ")),
+            "an env_clear batch must only be remarks, not runnable commands: {bat}"
+        );
+        assert!(!bat.contains("python.exe"), "{bat}");
+        assert!(!bat.contains("LOCALAPPDATA"), "{bat}");
+        assert!(!bat.contains("cd /d"), "{bat}");
+        let old: LaunchSpec = serde_json::from_value(serde_json::json!({
+            "engine": "llama_cpp", "command": "x", "args": [], "env": {}, "cwd": "c",
+            "endpoint": { "port": 1, "health_path": "/health", "alias": "a" }, "files": []
+        }))
+        .unwrap();
+        assert!(!old.env_clear, "old specs keep inheriting the environment as they always did");
     }
 
     #[test]

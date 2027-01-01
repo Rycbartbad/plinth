@@ -1,9 +1,10 @@
 // Settings: updates, start-up behaviour, network, disk and cache cleanup, diagnostics, chat-app snippets, experiments.
-import { $, esc, ico, toast, bad, fmtGb, hint, copyButton, infoDialog, closeDlg, importBar, applyVars, patchBar, patchText, bytesExact, later, confirmDialog, driveLetter, gatewayBase, go } from '../util.js';
-import { S, refresh, notify, refreshRemote } from '../store.js';
+import { $, esc, ico, toast, bad, fmtGb, hint, copyButton, infoDialog, closeDlg, importBar, applyVars, patchBar, patchText, bytesExact, later, confirmDialog, driveLetter, gatewayBase, go, errParts, infoButton, infoLine, showSection } from '../util.js';
+import { parse } from '../routes.js';
+import { S, refresh, notify, refreshRemote, invalidateInstancesScope } from '../store.js';
 import { api, listen } from '../api.js';
 import { H, loadAuto, setAuto, AUTO_NOTE } from '../hub.js';
-import { t, th, ta, lz, raw, msgText, getLang, fmtDateTime } from '../i18n.js';
+import { t, th, ta, lz, raw, msgText, getLang, fmtDateTime, fmtBytes } from '../i18n.js';
 import { engUpdCard, engUpdActions, paintEngUpd } from '../engupd.js';
 import { updateAddressField } from '../updatesrc.js';
 import { notesHtml, notesView, releaseUrl } from '../updatenotes.js';
@@ -17,9 +18,10 @@ import { projectInfo } from './feedback.js';
 import { canForget } from '../datadir.js';
 import { speechHostOptions } from '../audio-host-options.js';
 import { applyUiFont, composeFontStacks, fontInputState, normalizeUiFont } from '../font.js';
+import { piComponent, ensure as ensurePi, uninstall as uninstallPi, cancel as cancelPi } from '../pi-component.js';
 
 const el = () => $('[data-view=settings]');
-const T = { guide: 'cherry', scan: null, scanning: false, cleaning: false, cleaned: null, diag: null, busyDiag: false, checking: false, legacyBusy: false, fw: undefined, show: { access: false, management: false }, busy: null, extBusy: false, extDraft: null, remoteErr: null, tokShow: false, tokEdit: false, tokDraft: '', msTokShow: false, msTokEdit: false, msTokDraft: '', customRole: null, customShow: false, customDraft: '', notesOpen: false, audioHosts: undefined, audioHostsLoading: false, audioHostOps: new Map(), audioStopErrors: new Map(), audioHostError: null, fontDraft: null, fontBusy: false, fontError: null };
+const T = { guide: 'cherry', scan: null, scanning: false, cleaning: false, cleaned: null, diag: null, busyDiag: false, checking: false, legacyBusy: false, fw: undefined, show: { access: false, management: false }, busy: null, extBusy: false, extDraft: null, remoteErr: null, tokShow: false, tokEdit: false, tokDraft: '', msTokShow: false, msTokEdit: false, msTokDraft: '', ghTokShow: false, ghTokEdit: false, ghTokDraft: '', ghTokTest: null, ghTokBusy: false, customRole: null, customShow: false, customDraft: '', notesOpen: false, audioHosts: undefined, audioHostsLoading: false, audioHostOps: new Map(), audioStopErrors: new Map(), audioHostError: null, fontDraft: null, fontBusy: false, fontError: null };
 // Settings → Storage (issue #125): the two choices for a new root, the plan of a move, and the move running now.
 const MOVE = { target: null, plan: null, busy: false, err: null, errCode: null, run: null, adding: false };
 // The folder a "remove from the list" dialog is about (issue #292). Taking a folder out of the list never touches it.
@@ -202,6 +204,44 @@ function audioEntryCard() {
   </section>`;
 }
 
+function piCard() {
+  const st = piComponent.status, task = piComponent.task;
+  const err = piComponent.error || piComponent.uninstallError;
+  const errLine = err ? [errParts(err).what, errParts(err).why].filter(Boolean).join(t('sep.sentence')) : '';
+  let badge = '', body = '';
+  if (!st) {
+    body = piComponent.loading || !piComponent.loaded
+      ? `<p class="t-meta" role="status">${t('settings.pi_checking')}</p>`
+      : `<div class="notice caution" role="alert">${ico('warning')}<div class="grow"><p class="t-meta">${esc(errLine || t('settings.pi_unavailable'))}</p></div></div>`;
+  } else if (!st.supported) {
+    badge = `<span class="badge mist">${t('settings.pi_not_supported')}</span>`;
+    body = `<p class="t-meta">${t('settings.pi_unsupported')}</p>`;
+  } else {
+    badge = st.installed
+      ? `<span class="badge sage plain">${ico('check', true)}${t('settings.pi_installed')}</span>`
+      : `<span class="badge mist">${t('settings.pi_not_installed')}</span>`;
+    const version = st.installed ? (st.version || st.pinned_version) : st.pinned_version;
+    const size = Number(st.download_bytes || st.asset?.size) || 0;
+    const progress = task?.state === 'running'
+      ? `<div class="imp-prog"><div class="bar" id="pi-settings-bar" data-p="${Math.max(0, Math.min(1, Number(task.pct) || 0)).toFixed(3)}" role="progressbar" aria-valuenow="${Math.round(Math.max(0, Math.min(1, Number(task.pct) || 0)) * 100)}" aria-valuemin="0" aria-valuemax="100" aria-label="${ta('chats.pi_installing')}"><i></i></div><div class="chips"><button class="btn btn-ghost sm" type="button" data-action="pi-settings-cancel"${piComponent.cancelling ? ' aria-disabled="true"' : ''}>${t('chats.pi_cancel_download')}</button></div></div>`
+      : '';
+    body = `<dl class="kv"><dt>${t('settings.pi_version')}</dt><dd><code class="mono">${esc(version || '')}</code></dd>${st.installed ? '' : `<dt>${t('settings.pi_size')}</dt><dd>${esc(fmtBytes(size))}</dd>`}</dl>
+      ${progress}
+      ${errLine ? `<p class="t-meta" role="alert">${esc(errLine)}</p>` : ''}
+      ${st.installed
+        ? `<div class="chips"><button class="btn btn-outline sm" type="button" data-action="pi-settings-uninstall"${piComponent.uninstalling ? ' aria-disabled="true"' : ''}>${ico('trash', true)}${t(piComponent.uninstalling ? 'settings.pi_uninstalling' : 'settings.pi_uninstall')}</button></div>`
+        : `<p class="t-meta">${t('settings.pi_download_hint')}</p>`}
+      ${!st.installed && piComponent.cancelled ? `<p class="t-meta" role="status">${t('chats.pi_cancelled')}</p>` : ''}`;
+  }
+  return `<section class="card" id="sec-pi-component" aria-labelledby="h-pi-component">
+    <header><h2 class="t-card" id="h-pi-component">${t('settings.pi_title')}</h2>${badge}</header>
+    <p class="t-meta">${t('settings.pi_intro')}</p>
+    <div class="stack-sm">${body}
+      ${!st && err ? `<div class="chips"><button class="btn btn-outline sm" type="button" data-action="pi-settings-retry">${t('chats.pi_status_retry')}</button></div>` : ''}
+    </div>
+  </section>`;
+}
+
 function startupCard() {
   const s = S.settings || {};
   return `<section class="card" aria-labelledby="h-start">
@@ -322,17 +362,17 @@ function networkCard() {
     <header><h2 class="t-card" id="h-net">${t('settings.network')}</h2></header>
     <div class="stack-sm">
       <div class="stack-sm" id="net-manual">
-      <div class="field"><span class="lbl">${t('settings.download_source_order')}</span><div class="seg" role="radiogroup" aria-label="${ta('settings.download_source_order')}">${[['huggingface_only', t('settings.source_hf_only')], ['huggingface_first', t('settings.source_hf_first')], ['modelscope_first', t('settings.source_ms_first')], ['modelscope_only', t('settings.source_ms_only')]].map(([k, l]) => `<label><input type="radio" name="source_order" value="${k}" ${order === k ? 'checked' : ''}><span>${l}</span></label>`).join('')}</div><span class="hint">${t('settings.source_order_hint')}</span></div>
+      <div class="field"><span class="lbl">${t('settings.download_source_order')}${infoButton(t('settings.download_source_order'), infoLine('info', t('settings.source_order_hint')))}</span><div class="seg" role="radiogroup" aria-label="${ta('settings.download_source_order')}">${[['huggingface_only', t('settings.source_hf_only')], ['huggingface_first', t('settings.source_hf_first')], ['modelscope_first', t('settings.source_ms_first')], ['modelscope_only', t('settings.source_ms_only')]].map(([k, l]) => `<label><input type="radio" name="source_order" value="${k}" ${order === k ? 'checked' : ''}><span>${l}</span></label>`).join('')}</div></div>
       <p class="t-meta">${th('settings.current_source_order_line', { source: raw(esc(firstLabel)), endpoint: raw(esc(plan[0]?.endpoint || '')) })}</p>
       ${sourceLine()}
-      <label class="switch"><input type="checkbox" id="s-smart-source" data-s="smart_source" ${s.smart_source ? 'checked' : ''} aria-describedby="smart-source-hint"><span class="track"></span><span>${t('smart_source.enable')}</span></label>
-      <p class="t-meta" id="smart-source-hint">${t('smart_source.hint')}</p>
+      <div class="title-info"><label class="switch"><input type="checkbox" id="s-smart-source" data-s="smart_source" ${s.smart_source ? 'checked' : ''}><span class="track"></span><span>${t('smart_source.enable')}</span></label>${infoButton(t('smart_source.enable'), `<p class="t-meta info-line" id="smart-source-hint">${t('smart_source.hint')}</p>`)}</div>
       <div class="field"><label for="s-ep">${t('settings.download_sources_tried_in_order')}${hint('mirror', '?')}</label><textarea class="input mono" id="s-ep" rows="2" data-s="endpoints" spellcheck="false">${esc((s.endpoints || []).join('\n'))}</textarea><span class="hint">${t('settings.one_per_line_if_the')}</span></div>
       <div class="field"><label for="s-msep">${t('settings.modelscope_sources')}${hint('mirror', '?')}</label><textarea class="input mono" id="s-msep" rows="1" data-s="modelscope_endpoints" spellcheck="false" placeholder="https://modelscope.cn">${esc((s.modelscope_endpoints || []).join('\n'))}</textarea><span class="hint">${t('settings.modelscope_sources_hint')}</span></div>
       <div class="field"><label for="s-mirrors">${t('settings.github_mirrors')}${hint('mirror', '?')}</label><textarea class="input mono" id="s-mirrors" rows="2" data-s="github_mirrors" spellcheck="false" placeholder="https://gh-proxy.com">${esc((s.github_mirrors || []).join('\n'))}</textarea><span class="hint">${t('settings.github_mirrors_hint')}</span></div>
       </div>
       <p class="t-meta" id="s-dl-note">${t('settings.a_mirror_first_then_import')}</p>
       <div class="field"><label for="s-proxy">${t('settings.network_proxy')} <span class="hint">${t('settings.optional_downloads_and_update_checks')}</span></label><input class="input mono" id="s-proxy" data-s="proxy" value="${esc(s.proxy || '')}" placeholder="http://127.0.0.1:7890" autocomplete="off"><span class="hint">${t('settings.proxy_format_hint')} <code>http://127.0.0.1:7890</code></span></div>
+      ${githubTokenField()}
       ${tokenField()}
       ${msTokenField()}
       <div class="field"><label for="s-limit">${t('settings.download_speed_limit')}</label><input class="input" id="s-limit" disabled value="${ta('settings.not_supported_yet')}"><span class="hint">${t('settings.the_download_engine_has_no')}</span></div>
@@ -360,13 +400,13 @@ function tokenField() {
   }
   return `<div class="field key-field" id="f-hf-token"><label for="s-hf-token">${t('settings.hugging_face_access_token')} <span class="hint">${t('settings.optional_only_needed_for_gated')}</span></label>
     <div class="input-row"><input class="input mono" id="s-hf-token" type="${T.tokShow ? 'text' : 'password'}" value="${esc(T.tokDraft)}" placeholder="hf_…" autocomplete="off" spellcheck="false" autocapitalize="off">
-      <button class="icon-btn" data-action="tok-toggle" aria-pressed="${T.tokShow}" aria-label="${ta('settings.token', { tokShow: T.tokShow ? t('settings.hide') : t('settings.show') })}">${ico(T.tokShow ? 'eye-off' : 'eye')}</button></div>
+      <button class="icon-btn" data-action="tok-toggle" aria-pressed="${T.tokShow}" aria-label="${ta('settings.token', { tokShow: T.tokShow ? t('settings.hide') : t('settings.show') })}" title="${ta('settings.token', { tokShow: T.tokShow ? t('settings.hide') : t('settings.show') })}">${ico(T.tokShow ? 'eye-off' : 'eye')}</button></div>
     <div class="chips"><button class="btn btn-primary sm" data-action="tok-save">${ico('save', true)}${t('settings.save_token')}</button>
       ${set ? `<button class="btn btn-ghost sm" data-action="tok-cancel">${t('settings.cancel')}</button>` : link}</div>${hintTxt}</div>`;
 }
 /* ---------- ModelScope token (issue #80; public files need none) ----------
    Same shape as the Hugging Face token field above, kept apart: the backend never sends it back
-   (`modelscope_token_set` only). It is sent only to ModelScope origins — never to Hugging Face. */
+   (`modelscope_token_set` only). It is sent only to modelscope.cn — never to Hugging Face or a mirror. */
 const MS_TOKEN_URL = 'https://modelscope.cn/my/myProfile/accessToken';
 function msTokenField() {
   const set = !!S.settings?.modelscope_token_set, editing = T.msTokEdit || !set;
@@ -378,10 +418,78 @@ function msTokenField() {
   }
   return `<div class="field key-field" id="f-ms-token"><label for="s-ms-token">${t('settings.modelscope_access_token')} <span class="hint">${t('settings.modelscope_token_optional')}</span></label>
     <div class="input-row"><input class="input mono" id="s-ms-token" type="${T.msTokShow ? 'text' : 'password'}" value="${esc(T.msTokDraft)}" autocomplete="off" spellcheck="false" autocapitalize="off">
-      <button class="icon-btn" data-action="mstok-toggle" aria-pressed="${T.msTokShow}" aria-label="${ta('settings.token', { tokShow: T.msTokShow ? t('settings.hide') : t('settings.show') })}">${ico(T.msTokShow ? 'eye-off' : 'eye')}</button></div>
+      <button class="icon-btn" data-action="mstok-toggle" aria-pressed="${T.msTokShow}" aria-label="${ta('settings.token', { tokShow: T.msTokShow ? t('settings.hide') : t('settings.show') })}" title="${ta('settings.token', { tokShow: T.msTokShow ? t('settings.hide') : t('settings.show') })}">${ico(T.msTokShow ? 'eye-off' : 'eye')}</button></div>
     <div class="chips"><button class="btn btn-primary sm" data-action="mstok-save">${ico('save', true)}${t('settings.save_token')}</button>
       ${set ? `<button class="btn btn-ghost sm" data-action="mstok-cancel">${t('settings.cancel')}</button>` : `<button class="btn btn-ghost sm" data-action="mstok-open">${ico('external', true)}${t('settings.open_the_token_page')}</button>`}</div><span class="hint">${t('settings.modelscope_token_hint')}</span></div>`;
 }
+/* ---------- GitHub token for engine updates (issue #762) ----------
+   Saved only in Windows Credential Manager (`plinth_runtime::secrets`, its own target), never in settings, logs or the
+   page: `settings.github_token` only carries whether one is saved, the active source and whether this system can save.
+   The test calls `/rate_limit`; a rejected token (401) is reported and the anonymous quota is shown. On Linux saving is
+   not offered and the card says why; the environment variables keep working. */
+const GH_TOKEN_URL = 'https://github.com/settings/personal-access-tokens/new';
+function githubTokenTestBlock() {
+  const r = T.ghTokTest;
+  if (!r) return '';
+  const source = t(`settings.github_token_source.${r.source || 'anonymous'}`);
+  const time = r.reset_at ? fmtDateTime(Number(r.reset_at) * 1000) : '';
+  if (!r.ok) {
+    return `<div class="notice caution" id="gh-token-test" data-ok="false" role="status">${ico('warning')}<div class="grow"><p class="t-item">${t('settings.github_token_test_unreachable')}</p></div></div>`;
+  }
+  const invalid = r.token_invalid === true;
+  const hasQuota = r.remaining != null && r.limit != null;
+  const line = invalid
+    ? (hasQuota ? t('settings.github_token_fallback', { remaining: r.remaining, limit: r.limit, time }) : t('settings.github_token_result_reset_only', { source: t('settings.github_token_source.anonymous'), time }))
+    : (hasQuota ? t('settings.github_token_result', { source, remaining: r.remaining, limit: r.limit, time }) : t('settings.github_token_result_reset_only', { source, time }));
+  return `<div class="notice ${invalid ? 'caution' : 'ok-note'}" id="gh-token-test" data-ok="true" data-source="${esc(r.source || 'anonymous')}" data-token-invalid="${invalid}" role="status">${ico(invalid ? 'warning' : 'check')}<div class="grow">${invalid ? `<p class="t-item">${t('settings.github_token_invalid')}</p>` : ''}<p class="t-meta">${esc(line)}</p></div></div>`;
+}
+function githubTokenField() {
+  const gt = S.settings?.github_token || { saved: false, source: 'anonymous', can_save: false, token_page: GH_TOKEN_URL };
+  const canSave = gt.can_save === true;
+  const saved = gt.saved === true;
+  const source = gt.source || 'anonymous';
+  const sourceLine = `<p class="t-meta" id="gh-token-source" data-github-token-source="${esc(source)}">${esc(t('settings.github_token_source', { source: t(`settings.github_token_source.${source}`) }))}</p>`;
+  const page = gt.token_page || GH_TOKEN_URL;
+  const openBtn = `<button class="btn btn-ghost sm" data-action="ghtok-open-page" data-url="${esc(page)}">${ico('external', true)}${t('settings.github_token_create')}</button>`;
+  const testBtn = `<button class="btn btn-outline sm" data-action="ghtok-test"${T.ghTokBusy ? ' aria-disabled="true"' : ''}>${ico('refresh', true)}${t(T.ghTokBusy ? 'settings.github_token_testing' : 'settings.github_token_test')}</button>`;
+  const head = `<span class="lbl">${t('settings.github_token')} <span class="hint">${t('settings.github_token_optional_hint')}</span></span>`;
+  if (!canSave) {
+    return `<div class="field key-field" id="f-gh-token" data-github-token-can-save="false">${head}
+      <span class="hint" id="gh-token-linux">${t('settings.github_token_linux')}</span>
+      ${sourceLine}
+      <div class="chips">${testBtn}${openBtn}</div>${githubTokenTestBlock()}</div>`;
+  }
+  const editing = T.ghTokEdit || !saved;
+  if (!editing) {
+    return `<div class="field key-field" id="f-gh-token" data-github-token-can-save="true" data-github-token-saved="true">${head}
+      <div class="key-row"><code class="keybox mono" id="s-gh-token-box">${MASK}</code><span class="badge sage plain">${ico('success', true)}${t('common.saved')}</span>
+      <button class="btn btn-outline sm" data-action="ghtok-edit"${T.ghTokBusy ? ' aria-disabled="true"' : ''}>${ico('refresh', true)}${t('settings.replace')}</button>
+      <button class="btn btn-outline sm" data-action="ghtok-remove"${T.ghTokBusy ? ' aria-disabled="true"' : ''}>${ico('close', true)}${t('settings.github_token_remove')}</button></div>
+      <div class="chips">${testBtn}${openBtn}</div>
+      <span class="hint">${t('settings.github_token_hint')}</span>${sourceLine}${githubTokenTestBlock()}</div>`;
+  }
+  return `<div class="field key-field" id="f-gh-token" data-github-token-can-save="true" data-github-token-saved="${saved}">
+    <label for="s-gh-token">${head}</label>
+    <div class="input-row"><input class="input mono" id="s-gh-token" type="${T.ghTokShow ? 'text' : 'password'}" value="${esc(T.ghTokDraft)}" placeholder="github_pat_…" autocomplete="off" spellcheck="false" autocapitalize="off">
+      <button class="icon-btn" data-action="ghtok-toggle" aria-pressed="${T.ghTokShow}" aria-label="${ta('settings.token', { tokShow: T.ghTokShow ? t('settings.hide') : t('settings.show') })}" title="${ta('settings.token', { tokShow: T.ghTokShow ? t('settings.hide') : t('settings.show') })}">${ico(T.ghTokShow ? 'eye-off' : 'eye')}</button></div>
+    <div class="chips"><button class="btn btn-primary sm" data-action="ghtok-save"${T.ghTokBusy ? ' aria-disabled="true"' : ''}>${ico('save', true)}${t('settings.save_token')}</button>
+      ${saved ? `<button class="btn btn-ghost sm" data-action="ghtok-cancel">${t('settings.cancel')}</button>` : ''}${testBtn}${openBtn}</div>
+    <span class="hint">${t('settings.github_token_hint')}</span>${sourceLine}${githubTokenTestBlock()}</div>`;
+}
+/** Switch to Settings → Network, open its card and focus the GitHub token field (the engine update notice's entry). */
+export function openGithubToken() {
+  const view = el();
+  if (!view) return false;
+  showSection(view, 'network');
+  const field = document.getElementById('f-gh-token');
+  if (!field) return false;
+  field.scrollIntoView({ block: 'center' });
+  const input = document.getElementById('s-gh-token');
+  if (input) input.focus();
+  else field.querySelector('button[data-action="ghtok-edit"], button[data-action="ghtok-test"]')?.focus();
+  return true;
+}
+
 /* ---------- remote access (local network access) ---------- */
 const MASK = '••••••••••••••••••••••••';
 const rpill = (c, t, i) => `<span class="badge ${c} plain">${i ? ico(i, true) : ''}${esc(t)}</span>`;
@@ -404,7 +512,7 @@ function keyRow(which, label, term, custom = false) {
   return `<div class="field key-field"><span class="lbl">${label} ${hint(term, '?')}</span>
     <div class="key-row">
       <code class="keybox mono" id="rk-${which}" ${k ? '' : 'data-none="true"'}>${k ? (shown ? esc(k) : MASK) : t('settings.cant_read_the_key')}</code>
-      <button class="icon-btn" data-action="rk-toggle" data-k="${which}" aria-pressed="${shown}" aria-label="${shown ? t('settings.hide') : t('settings.show')}${label}" ${k ? '' : 'aria-disabled="true"'}>${ico(shown ? 'eye-off' : 'eye')}</button>
+      <button class="icon-btn" data-action="rk-toggle" data-k="${which}" aria-pressed="${shown}" aria-label="${shown ? t('settings.hide') : t('settings.show')}${label}" title="${shown ? t('settings.hide') : t('settings.show')}${label}" ${k ? '' : 'aria-disabled="true"'}>${ico(shown ? 'eye-off' : 'eye')}</button>
       <button class="btn btn-pebble sm" data-action="rk-copy" data-k="${which}" ${k ? '' : 'aria-disabled="true"'}>${ico('copy', true)}<span>${t('common.copy')}</span></button>
       <button class="btn btn-outline sm" data-action="rk-regen" data-k="${which}" ${T.busy ? 'aria-disabled="true"' : ''}>${ico('refresh', true)}${t('settings.regenerate')}</button>
     </div>
@@ -419,7 +527,7 @@ function customKeyEditor() {
   return `<div class="field key-field" id="f-${T.customRole}-custom">
     <label for="${customInputId()}">${customLabel()} <span class="hint">${rule}</span></label>
     <div class="input-row"><input class="input mono" id="${customInputId()}" type="${T.customShow ? 'text' : 'password'}" autocomplete="new-password" spellcheck="false" autocapitalize="off" placeholder="${esc(rule)}">
-      <button class="icon-btn" data-action="rk-custom-toggle" aria-pressed="${T.customShow}" aria-label="${T.customShow ? t('settings.hide') : t('settings.show')}${customLabel()}">${ico(T.customShow ? 'eye-off' : 'eye')}</button></div>
+      <button class="icon-btn" data-action="rk-custom-toggle" aria-pressed="${T.customShow}" aria-label="${T.customShow ? t('settings.hide') : t('settings.show')}${customLabel()}" title="${T.customShow ? t('settings.hide') : t('settings.show')}${customLabel()}">${ico(T.customShow ? 'eye-off' : 'eye')}</button></div>
     <div class="chips"><button class="btn btn-primary sm" data-action="rk-custom-save" ${T.busy ? 'aria-disabled="true"' : ''}>${ico('save', true)}${t(admin ? 'settings.save_management_key' : 'settings.save_access_key')}</button>
       <button class="btn btn-ghost sm" data-action="rk-custom-cancel">${t('settings.cancel')}</button></div>
     </div>`;
@@ -657,7 +765,11 @@ listen('library://move', (p) => {
   const kept = moveKeptText(p);
   const withKept = (text) => kept ? `${text} ${kept}` : text;
   MOVE.run = null; MOVE.target = null; MOVE.plan = null; MOVE.err = null; MOVE.errCode = null;
-  if (done) { toast(withKept(t('storage.move_done'))); refresh(['settings', 'library', 'engines']).catch(() => {}); }
+  if (done) {
+    invalidateInstancesScope();
+    toast(withKept(t('storage.move_done')));
+    refresh(['settings', 'library', 'engines']).catch(() => {});
+  }
   else if (cancelled) toast(withKept(t('storage.move_cancelled')), 'info');
   else toast(withKept(p.message ? msgText(p.message) : t('storage.move_failed')), 'error');
   notify('move');
@@ -817,8 +929,7 @@ function externalServicesCard() {
     <span class="chips"><button class="btn btn-ghost sm" type="button" data-action="ext-remove" data-protocol="${esc(d.protocol)}" data-url="${esc(d.baseUrl)}" ${T.extBusy ? 'aria-disabled="true"' : ''}>${ico('minus', true)}${esc(t('external_services.remove'))}</button></span>
   </div>`).join('');
   return `<section class="card" id="sec-external-services" aria-labelledby="h-ext">
-    <header><h2 class="t-card" id="h-ext">${esc(t('external_services.title'))}</h2><span class="badge mist">${esc(t('external_services.kind'))}</span></header>
-    <p class="t-meta">${esc(t('external_services.note'))}</p>
+    <header><div class="title-info"><h2 class="t-card" id="h-ext">${esc(t('external_services.title'))}</h2>${infoButton(t('external_services.title'), infoLine('lan', esc(t('external_services.note'))))}</div><span class="badge mist">${esc(t('external_services.kind'))}</span></header>
     ${rows ? `<div class="stack-sm ext-list">${rows}</div>` : `<p class="t-meta" id="ext-empty">${esc(t('external_services.empty'))}</p>`}
     <div class="field"><label for="s-ext-protocol">${esc(t('external_services.protocol'))}</label><select class="input" id="s-ext-protocol" autocomplete="off"><option value="openai">${esc(t('external_services.protocol_openai'))}</option><option value="ollama">${esc(t('external_services.protocol_ollama'))}</option></select></div>
     <div class="field"><label for="s-ext-url">${esc(t('external_services.base'))}</label><input class="input mono" id="s-ext-url" type="text" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://example.invalid/v1"></div>
@@ -837,7 +948,7 @@ const groups = [
     </section>` + externalServicesCard()],
   ['remote', 'lock', () => `<section class="card" aria-labelledby="h-remote">${remoteBlock()}</section>${snippetCard()}`],
   ['storage', 'disk', () => storageCard() + cacheCard()],
-  ['general', 'tuning', () => startupCard() + cliCard() + audioEntryCard() + engineCard() + autoLoadCard() + diagCard() + advancedCard()],
+  ['general', 'tuning', () => startupCard() + piCard() + cliCard() + audioEntryCard() + engineCard() + autoLoadCard() + diagCard() + advancedCard()],
   ['project', 'info', () => '<div id="project-body" class="stack"></div>'],
 ];
 
@@ -873,10 +984,10 @@ export function render() {
   const speechFields = ['audio-host-engine-speech', 'audio-host-model-speech', 'audio-host-voice', 'audio-host-sid'];
   const draftValues = speechFields.map(id => document.getElementById(id)?.value);
   const open = new Map([...el().querySelectorAll('details[id]')].map(d => [d.id, d.open]));
-  const active = el().querySelector('[aria-current="location"]')?.dataset.group || 'updates';
+  // `#/settings/<section>` opens that section; otherwise the one on screen stays.
+  const asked = parse(location.hash);
+  const active = (asked.view === 'settings' && groups.some(([id]) => id === asked.tab) && asked.tab) || el().querySelector('[aria-current="location"]')?.dataset.group || 'updates';
   const existing = $('#project-body');
-  const focusGroup = document.activeElement?.closest('.preferences-group')?.id;
-  const onSummary = document.activeElement?.tagName === 'SUMMARY';
   if (existing && !projectCacheMatches(existing, S.settings, getLang())) {
     delete existing.dataset.loaded;
     existing.replaceChildren();
@@ -885,14 +996,14 @@ export function render() {
   <div class="page-head">
     <div><h1 class="t-display" id="h-settings" tabindex="-1">${t('common.settings')}</h1>
     <p class="t-meta">${t('settings.updates_startup_network_disk_cleanup')}</p></div>
-    <button class="btn btn-pebble sm" data-action="settings-jump" data-group="general">${t('lang.' + getLang())}</button>
+    <button class="btn btn-ghost sm" data-action="settings-jump" data-group="general">${t('lang.' + getLang())}</button>
   </div>
   ${legacyBanner()}
   <div class="preferences">
     <nav class="preferences-nav" aria-label="${ta('common.settings')}">${groups.map(([id, icon]) => `<button type="button" class="btn btn-ghost sm" data-action="settings-jump" data-group="${id}" aria-controls="settings-${id}" ${active === id ? 'aria-current="location"' : ''}>${ico(icon, true)}${t('settings.group_' + id)}</button>`).join('')}</nav>
-    <div class="preferences-list">${groups.map(([id, , body]) => `<details class="preferences-group" id="settings-${id}" ${(open.get('settings-' + id) ?? (id !== 'project')) ? 'open' : ''}>
-      <summary><span><strong class="t-card">${t('settings.group_' + id)}</strong><span class="t-meta">${t('settings.note_' + id)}</span></span>${ico('chevron-down', true)}</summary>
-      ${body()}</details>`).join('')}</div>
+    <div class="preferences-list">${groups.map(([id, , body]) => `<section class="preferences-group" id="settings-${id}" aria-labelledby="h-settings-${id}"${active === id ? '' : ' hidden'}>
+      <header class="preferences-head" tabindex="-1"><h2 class="t-card" id="h-settings-${id}">${t('settings.group_' + id)}</h2><span class="t-meta">${t('settings.note_' + id)}</span></header>
+      ${body()}</section>`).join('')}</div>
   </div>`;
   const fields = speechFields.map(id => document.getElementById(id));
   if (fields.every(Boolean) && draftValues.every(v => v !== undefined)
@@ -907,17 +1018,15 @@ export function render() {
   const extProtocol = document.getElementById('s-ext-protocol');
   if (extProtocol && T.extDraft) extProtocol.value = T.extDraft.protocol;
   if (existing) $('#project-body').replaceWith(existing);
-  for (const d of el().querySelectorAll('details[id]:not(.preferences-group)')) if (open.has(d.id)) d.open = open.get(d.id);
-  const project = $('#settings-project');
-  project.ontoggle = () => { if (project.open) loadProject(); };
-  if (project.open) loadProject();
-  if (onSummary && focusGroup) document.getElementById(focusGroup)?.querySelector('summary')?.focus({ preventScroll: true });
+  for (const d of el().querySelectorAll('details[id]')) if (open.has(d.id)) d.open = open.get(d.id);
+  if (active === 'project') loadProject();
   applyVars(el());
   paintFontField();
   if (!H.auto && !H.autoAsked) { H.autoAsked = true; loadAuto(); }
   if (S.remote?.enabled && T.fw === undefined) loadFw();
   if (T.cli === undefined) loadCli();
   if (T.audioHosts === undefined) loadAudioHosts();
+  void ensurePi();
 }
 
 export function update(what) {
@@ -937,7 +1046,7 @@ export function update(what) {
     const bar = document.getElementById('lin-dl-bar');
     if (bar && patchBar(bar, S.linux.pct)) return;
   }
-  if (what === 'remote' || what === 'gateway' || ['update', 'linux', 'refresh', 'legacy', 'import', 'hub', 'move'].includes(what)) {
+  if (what === 'remote' || what === 'gateway' || ['update', 'linux', 'refresh', 'legacy', 'import', 'hub', 'move', 'pi'].includes(what)) {
     // Do not rebuild the page under a field the user is typing in.
     const a = document.activeElement;
     if (a && el().contains(a) && /^(INPUT|TEXTAREA)$/.test(a.tagName) && a.type !== 'checkbox' && a.type !== 'radio') return;
@@ -1074,6 +1183,9 @@ export const actions = {
   'ui-font-cancel'() { cancelFontDraft(); },
   'ui-font-reset'() { return resetUiFont(); },
   'open-audio'() { go('audio'); },
+  async 'pi-settings-uninstall'() { const ok = await uninstallPi(); if (ok) toast(t('settings.pi_uninstalled')); else toast(t('settings.pi_uninstall_failed'), 'error'); },
+  'pi-settings-retry'() { piComponent.error = null; return ensurePi(true); },
+  'pi-settings-cancel'() { return cancelPi(); },
   async 'audio-host-refresh'() {
     T.audioHostError = null;
     T.audioHosts = undefined;
@@ -1115,16 +1227,15 @@ export const actions = {
   },
   'settings-jump'(b) {
     const d = document.getElementById('settings-' + b.dataset.group);
-    d.open = true;
-    for (const item of el().querySelectorAll('.preferences-nav button')) {
-      if (item.dataset.group === b.dataset.group) item.setAttribute('aria-current', 'location');
-      else item.removeAttribute('aria-current');
-    }
+    showSection(el(), b.dataset.group);
+    // An address that named another section would otherwise win the next redraw.
+    if (parse(location.hash).tab) history.replaceState(null, '', '#/settings');
+    if (b.dataset.group === 'project') loadProject();
     if (b.matches('.page-head button')) {
       const language = d.querySelector('[name=ui_language]:checked');
       if (language) { language.focus(); language.closest('.field').scrollIntoView({ block: 'center' }); return; }
     }
-    d.querySelector('summary').focus({ preventScroll: true });
+    d.querySelector('.preferences-head').focus({ preventScroll: true });
     d.scrollIntoView({ block: 'start' });
   },
   ...engUpdActions,
@@ -1224,6 +1335,59 @@ export const actions = {
     T.tokDraft = ''; T.tokShow = false; T.tokEdit = false;
     await patch({ hf_token: v }, t('settings.token_saved'));
   },
+  'ghtok-toggle'(b) {
+    T.ghTokShow = !T.ghTokShow;
+    const inp = document.getElementById('s-gh-token');
+    if (inp) inp.type = T.ghTokShow ? 'text' : 'password';
+    b.setAttribute('aria-pressed', String(T.ghTokShow));
+    b.setAttribute('aria-label', `${T.ghTokShow ? t('settings.hide') : t('settings.show')}${t('settings.token_2')}`);
+    b.innerHTML = ico(T.ghTokShow ? 'eye-off' : 'eye');
+  },
+  async 'ghtok-save'(b) {
+    if (T.ghTokBusy) return;
+    const v = (document.getElementById('s-gh-token')?.value || '').trim();
+    if (!v) return bad(b, t('settings.github_token_empty'));
+    if (/\s/.test(v)) return bad(b, t('settings.github_token_bad_format'));
+    T.ghTokBusy = true; render();
+    try {
+      const gt = await api.githubTokenSave(v);
+      S.settings = { ...S.settings, github_token: gt };
+      T.ghTokDraft = ''; T.ghTokShow = false; T.ghTokEdit = false; T.ghTokTest = null;
+      toast(t('settings.github_token_saved_toast'));
+    } catch (e) {
+      T.ghTokBusy = false; render();
+      toast(e.message || String(e), 'error');
+      return;
+    }
+    T.ghTokBusy = false; render();
+  },
+  'ghtok-edit'() { if (T.ghTokBusy) return; T.ghTokEdit = true; T.ghTokDraft = ''; T.ghTokTest = null; render(); document.getElementById('s-gh-token')?.focus(); },
+  'ghtok-cancel'() { T.ghTokEdit = false; T.ghTokDraft = ''; T.ghTokShow = false; render(); },
+  async 'ghtok-remove'(b) {
+    if (T.ghTokBusy) return;
+    if (!(await confirmDialog({ title: t('settings.github_token_confirm_title'), body: t('settings.github_token_confirm_body'), ok: t('settings.github_token_remove'), cancel: t('settings.keep_it'), danger: true }))) return;
+    T.ghTokBusy = true; render();
+    try {
+      const gt = await api.githubTokenRemove();
+      S.settings = { ...S.settings, github_token: gt };
+      T.ghTokDraft = ''; T.ghTokShow = false; T.ghTokEdit = false; T.ghTokTest = null;
+      toast(t('settings.github_token_removed_toast'));
+    } catch (e) { T.ghTokBusy = false; render(); toast(e.message || String(e), 'error'); return; }
+    T.ghTokBusy = false; render();
+  },
+  async 'ghtok-test'() {
+    if (T.ghTokBusy) return;
+    T.ghTokBusy = true; T.ghTokTest = null; render();
+    try {
+      const r = await api.githubTokenTest();
+      T.ghTokTest = r;
+      if (r && typeof r === 'object') S.settings = { ...S.settings, github_token: { saved: r.saved, source: r.source, can_save: r.can_save, token_page: r.token_page } };
+    } catch {
+      T.ghTokTest = { ok: false, source: S.settings?.github_token?.source || 'anonymous', status: 0 };
+    }
+    T.ghTokBusy = false; render();
+  },
+  async 'ghtok-open-page'(b) { try { await api.openUrl(b?.dataset?.url || S.settings?.github_token?.token_page || GH_TOKEN_URL); } catch (e) { toast(e.message || String(e), 'error'); } },
   'tok-edit'() { T.tokEdit = true; T.tokDraft = ''; render(); document.getElementById('s-hf-token')?.focus(); },
   'tok-cancel'() { T.tokEdit = false; T.tokDraft = ''; T.tokShow = false; render(); },
   async 'tok-clear'(b) {
@@ -1374,6 +1538,7 @@ export const actions = {
     try {
       const r = await api.libraryRootActivate(path, 'path');
       S.settings = r.settings;
+      invalidateInstancesScope();
       await refresh(['library', 'engines']).catch(() => {});
       toast(t('storage.path_changed'), 'success');
     } catch (e) { toast(e.message || String(e), 'error'); }
@@ -1439,6 +1604,7 @@ export function onInput(e) {
   if (e.target?.id === 's-ui-font') { rememberFontDraft(e.target.value); return; }
   if (e.target?.id === 's-hf-token') T.tokDraft = e.target.value;
   if (e.target?.id === 's-ms-token') T.msTokDraft = e.target.value;
+  if (e.target?.id === 's-gh-token') T.ghTokDraft = e.target.value;
   if (e.target?.id === customInputId()) T.customDraft = e.target.value;
   if (e.target?.id === 's-ext-url') T.extDraft = { ...(T.extDraft || { protocol: document.getElementById('s-ext-protocol')?.value || 'openai' }), url: e.target.value };
 }
@@ -1453,6 +1619,7 @@ export function onKey(e) {
   }
   if (e.key === 'Enter' && e.target?.id === 's-hf-token') { e.preventDefault(); actions['tok-save'](document.querySelector('[data-action="tok-save"]')); }
   if (e.key === 'Enter' && e.target?.id === 's-ms-token') { e.preventDefault(); actions['mstok-save'](document.querySelector('[data-action="mstok-save"]')); }
+  if (e.key === 'Enter' && e.target?.id === 's-gh-token') { e.preventDefault(); actions['ghtok-save'](document.querySelector('[data-action="ghtok-save"]')); }
   if (e.key === 'Enter' && e.target?.id === customInputId()) { e.preventDefault(); actions['rk-custom-save'](document.querySelector('[data-action="rk-custom-save"]')); }
 }
 export async function onChange(e) {

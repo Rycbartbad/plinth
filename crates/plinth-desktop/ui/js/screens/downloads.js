@@ -1,7 +1,8 @@
 // task_active owns live attempts and per-library history. Older windows kept a small local list.
 import { partialsBlock } from './prepare.js';
 import { spaceRows } from '../prepare-space.js';
-import { confirmBig, $, esc, ico, toast, go, later, fmtEta, fmtTime, openDlg, confirmDialog, applyVars, patchBar, patchText, hint, errorBlock, ENGINE_NAME } from '../util.js';
+import { confirmBig, $, esc, ico, toast, go, later, fmtEta, fmtTime, openDlg, confirmDialog, applyVars, patchBar, patchText, errorBlock, ENGINE_NAME, infoButton, infoLine } from '../util.js';
+import { TERMS } from '../glossary.js';
 import { flip, revealActions } from '../motion.js';
 import { S, setCurrent, liveDownloads, syncDownloads } from '../store.js';
 import { api } from '../api.js';
@@ -11,6 +12,7 @@ import { launchNotice } from '../launchcheck.js';
 import { clearRecords, loadRecords, saveRecords, upgradeRecords, RECENT_MAX } from '../downloadreg.js';
 import { sameLibrary } from '../libroot.js';
 import { t, th, ta, raw, msgText } from '../i18n.js';
+import { H } from '../hub.js';
 
 const el = () => $('[data-view=downloads]');
 
@@ -221,11 +223,8 @@ export function render() {
       ${count.paused ? `<span class="badge mist plain">${th('downloads.count_paused', { n: raw(count.paused) })}</span>` : ''}
       ${count.verifying ? `<span class="badge lavender plain">${th('downloads.count_verifying', { n: raw(count.verifying) })}</span>` : ''}</div>
       ${S.historyError ? `<p role="alert">${t('downloads.history_error')}</p>` : ''}
-      <p class="t-meta">${t('downloads.intro')}${hint('mirror', '?')}</p>
+      <p class="t-meta title-info">${t('downloads.intro')}${infoButton(t('downloads.facts_label'), `${[['refresh', 'recover'], ['clock', 'recent'], ['resume', 'resume']].map(([icon, name]) => infoLine(icon, `<strong>${t('downloads.fact_' + name + '_title')}</strong> · ${t('downloads.fact_' + name)}`)).join('')}${infoLine('globe', esc(TERMS.find((x) => x.id === 'mirror').short))}`)}</p>
     </div>
-  </div>
-  <div class="download-facts" aria-label="${ta('downloads.facts_label')}">
-    ${[['refresh', 'recover'], ['clock', 'recent'], ['resume', 'resume']].map(([icon, name]) => `<div class="download-fact">${ico(icon)}<div><strong>${t('downloads.fact_' + name + '_title')}</strong><span>${t('downloads.fact_' + name)}</span></div></div>`).join('')}
   </div>
   ${dup ? `<div class="duplicate-note" id="dl-dup-note" role="status">${ico('info')}<span>${th('downloads.duplicate_note', { name: raw(esc(dup.name || '')) })}</span><button class="btn btn-ghost sm" data-action="dl-dup-close">${t('downloads.duplicate_dismiss')}</button></div>` : ''}
   <section class="download-section" aria-labelledby="h-download-active">
@@ -345,8 +344,8 @@ function detailHtml(row) {
   ].filter(([, v]) => v !== '' && v != null);
   const error = live ? x.error : x.error;
   return `<div class="in">
-    <header class="dm-head"><div class="grow"><h2 class="t-section" id="dd-t">${t('downloads.detail_title')}</h2></div><button class="icon-btn" data-action="dlg-close" data-dlg="dlg-download" aria-label="${ta('common.close')}">${ico('close')}</button></header>
-    <div class="kv">${rows.map(([k, v]) => `<div><span class="kv-k">${t(k)}</span><span class="kv-v mono">${esc(v)}</span></div>`).join('')}</div>
+    <header class="dm-head"><div class="grow"><h2 class="t-section" id="dd-t">${t('downloads.detail_title')}</h2></div><button class="icon-btn" data-action="dlg-close" data-dlg="dlg-download" aria-label="${ta('common.close')}" title="${ta('common.close')}">${ico('close')}</button></header>
+    <dl class="kv">${rows.map(([k, v]) => `<dt>${t(k)}</dt><dd class="mono">${esc(v)}</dd>`).join('')}</dl>
     ${error?.step === 'launch' ? launchNotice(error, { downloaded: true, button: false }) : error ? errorBlock(error, {}) : ''}
     <p class="t-meta">${t('downloads.detail_note')}</p>
     <div class="foot"><button class="btn btn-ghost" data-action="dlg-close" data-dlg="dlg-download">${t('common.close')}</button></div>

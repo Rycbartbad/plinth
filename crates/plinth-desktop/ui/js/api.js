@@ -35,13 +35,17 @@ async function call(cmd, req) {
 
 export const listen = (event, fn) => T.event.listen(event, (e) => fn(e.payload));
 
-// Even a failed readback can follow a successful mutation. Invalidate previews
-// before the operation and invalidate any selection started while it was pending.
+// A save or a removal is told twice, before and after, with the same `op`: who began it is known by that. The second event has what the
+// backend has saved as `profile` (null after a removal), or `failed`: then the write may have taken effect all the same.
 export const byokChanges = new EventTarget();
 async function mutateByok(cmd, req) {
-  byokChanges.dispatchEvent(new Event('change'));
-  try { return await call(cmd, req); }
-  finally { byokChanges.dispatchEvent(new Event('change')); }
+  const op = {}, tell = (more) => byokChanges.dispatchEvent(Object.assign(new Event('change'), { op }, more));
+  tell({ begins: true });
+  try {
+    const profile = await call(cmd, req);
+    tell({ profile: profile ?? null });
+    return profile;
+  } catch (e) { tell({ failed: true }); throw e; }
 }
 
 export const api = {
@@ -106,19 +110,45 @@ export const api = {
   retryStop: (retry) => call('instance_retry_stop', retry),
   status: () => call('instance_status'),
   gateway: () => call('gateway_status'),
+  // Plinth Live (MiniCPM-o 5.5 local pilot): loopback engine and IPC-only session bridge. No URL or port crosses IPC.
+  liveStatus: () => call('live_status'),
+  liveStart: (input_mode, params = {}, extra = {}) => call('live_start', { input_mode, params, ...extra }),
+  liveHistoryList: () => call('live_history_list'),
+  liveHistoryGet: (id) => call('live_history_get', { id }),
+  liveHistoryDelete: (id) => call('live_history_delete', { id }),
+  liveStop: () => call('live_stop'),
+  liveAppendAudio: (audio_base64, video_frame = null, model_speaking = false) => call('live_append_audio', { audio_base64, ...(video_frame ? { video_frame } : {}), ...(model_speaking ? { model_speaking: true } : {}) }),
+  liveSendText: (text, video_frame = null, typing = false) => call('live_send_text', { text, typing, ...(video_frame ? { video_frame } : {}) }),
+  liveSetTyping: (typing) => call('live_set_typing', { typing }),
+  liveBargeIn: () => call('live_barge_in'),
+  liveConfirm: (id, allow, offline_pilot = false, text = null) => call('live_confirm', { id, allow, offline_pilot, ...(text == null ? {} : { text }) }),
+  liveAgents: () => call('live_agents'),
+  liveAgentConnect: (id) => call('live_agent_connect', { id }),
+  liveAgentFolder: (path) => call('live_agent_folder', { path }),
+  liveAgentStop: () => call('live_agent_stop'),
+  liveAgentAccess: (mode) => call('live_agent_access', { mode }),
+  liveAgentDraft: (id, text) => call('live_agent_draft', { id, text }),
+  liveModelDownload: (tier) => call('live_model_download', tier ? { tier } : undefined),
+  liveSetVoice: (id) => call('live_set_voice', { id }),
+  liveVoiceDownload: (id) => call('live_voice_download', { id }),
+  liveSetPaths: (engine_dir, model_dir) => call('live_set_paths', { engine_dir, model_dir }),
+  liveComponentStatus: () => call('live_component_status'),
+  liveComponentInstall: () => call('live_component_install'),
+  liveSetupStart: (tier) => call('live_setup_start', tier ? { tier } : undefined),
+  liveSetupStatus: () => call('live_setup_status'),
   audioHosts: () => call('audio_hosts_status'),
   audioHostStart: (req) => call('audio_host_start', req),
   audioHostStop: (req) => call('audio_host_stop', req),
   catalogRefresh: () => call('catalog_refresh'),
   byok: () => call('byok_get'),
-  prepareTurn: (keyRef, text) => call('byok_prepare_turn', { keyRef, text }),
-  reviewTurn: (id) => call('byok_review_turn', { id }),
-  cancelTurn: (id) => call('byok_cancel_turn', { id }),
-  checkByokTarget: (keyRef) => call('byok_check_target', { keyRef }),
   saveByok: (req) => mutateByok('byok_save', req),
   deleteByok: (keyRef) => mutateByok('byok_delete', { keyRef }),
   settings: () => call('settings_get'),
   setSettings: (patch) => call('settings_set', { patch }),
+  // Settings → Network: the optional GitHub token for engine updates (saved only in Windows Credential Manager).
+  githubTokenSave: (token) => call('github_token_save', { token }),
+  githubTokenRemove: () => call('github_token_remove'),
+  githubTokenTest: () => call('github_token_test'),
   // The network check (0.1.8): probes every model/engine/update source and answers the rows and a suggested order.
   // `{ timeout_ms, groups }`: the first-run check asks for a short timeout, Settings for a longer one.
   networkDiagnose: (req = {}) => call('network_diagnose', req),
@@ -136,14 +166,67 @@ export const api = {
   // the run folder's log, and one alias' lifecycle. The plural prefix belongs to the definitions — `start`/`stop` above
   // are still the 0.1.7 workspace's single instance, whose command names this release must not move.
   instancesList: () => call('instances_list'),
+  instanceNew: (req) => call('instance_new', req),
   instanceLogs: (alias, lines = 0) => call('instance_logs', { alias, lines }),
   instancesStart: (alias) => call('instances_start', { alias }),
   instancesStop: (alias) => call('instances_stop', { alias }),
   instancesRestart: (alias) => call('instances_restart', { alias }),
   // What the composer may attach (issue #239): whether the running model can see, from the same facts the library card shows.
   chatCapabilities: () => call('chat_capabilities'),
-  chat: (messages, summary_tokens) => call('chat_send', { messages, summary_tokens }),
   chatCancel: (id) => call('chat_cancel', { id }),
+  // The saved conversations (README.md). The page names ids, versions, new words and files, and nothing else.
+  chatsStatus: (retry = false) => call('chats_status', retry ? { retry } : {}),
+  chatsCreate: (req) => call('chats_create', req),
+  chatsList: (after, limit) => call('chats_list', { ...(after ? { after } : {}), limit }),
+  chatsSearch: (query, after, limit) => call('chats_search', { query, ...(after ? { after } : {}), limit }),
+  chatsGet: (id) => call('chats_get', { id }),
+  chatsFile: (id, hash) => call('chats_file', { id, hash }),
+  chatsReadOffice: (reading, name, data) => call('chats_read_office', { reading, name, data }),
+  chatsStopReading: (reading) => call('chats_stop_reading', { reading }),
+  chatsRename: (id, title) => call('chats_rename', { id, title }),
+  chatsPin: (id, pinned) => call('chats_pin', { id, pinned }),
+  chatsSetTarget: (id, target) => call('chats_set_target', { id, target }),
+  chatsSetSettings: (id, settings) => call('chats_set_settings', { id, settings }),
+  chatsAssistants: () => call('chats_assistants', {}),
+  chatsSaveAssistants: (all) => call('chats_save_assistants', all),
+  promptsGet: () => call('prompts_get', {}),
+  promptsSelect: (mode, id) => call('prompts_select', { mode, id }),
+  promptsSave: (req) => call('prompts_save', req),
+  promptsDelete: (id) => call('prompts_delete', { id }),
+  chatsCover: (image) => call('chats_cover', { image }),
+  chatsDelete: (id) => call('chats_delete', { id }),
+  chatsUndoDelete: (id) => call('chats_undo_delete', { id }),
+  chatsSelect: (id, message) => call('chats_select', { id, message }),
+  chatsSend: (req) => call('chats_send', req),
+  chatsEdit: (req) => call('chats_edit', req),
+  chatsRegenerate: (req) => call('chats_regenerate', req),
+  chatsContinue: (req) => call('chats_continue', req),
+  chatsDeleteMessage: (id, message) => call('chats_delete_message', { id, message }),
+  chatsUndoDeleteMessage: (id, deletion) => call('chats_undo_delete_message', { id, deletion }),
+  chatsFork: (id, message, title) => call('chats_fork', { id, message, title }),
+  chatsModels: (key_ref) => call('chats_models', { key_ref }),
+  chatsExport: (id, format) => call('chats_export', { id, format }),
+  chatsImport: () => call('chats_import', {}),
+  chatsCompact: (req) => call('chats_compact', req),
+  chatsToolsGet: () => call('chats_tools_get', {}),
+  chatsToolsSaveSearch: (req) => call('chats_tools_save_search', req),
+  chatsToolsSaveMcp: (req) => call('chats_tools_save_mcp', req),
+  chatsMcpTools: (server) => call('chats_mcp_tools', { server }),
+  chatsSetTools: (req) => call('chats_set_tools', req),
+  chatsToolDecide: (req) => call('chats_tool_decide', req),
+  chatsToolForget: (req) => call('chats_tool_forget', req),
+  chatsUndoPiChanges: (req) => call('chats_undo_pi_changes', req),
+  // Local speech recognition for the chat composer: start waits for the pinned models on first use; audio chunks
+  // are 16 kHz mono float32; partial text arrives on asr://partial; stop returns the final second-pass text.
+  asrDictationStart: (lang) => call('asr_dictation_start', { lang }),
+  asrDictationAudio: (id, data) => call('asr_dictation_audio', { id, data }),
+  asrDictationStop: (id) => call('asr_dictation_stop', { id }),
+  asrDictationCancel: (id) => call('asr_dictation_cancel', { id }),
+  asrStatus: () => call('asr_status'),
+  // The optional Pi Agent component: status, install (task progress on task://progress, cancel via download_cancel) and uninstall.
+  piComponentStatus: () => call('pi_component_status'),
+  piComponentInstall: () => call('pi_component_install'),
+  piComponentUninstall: () => call('pi_component_uninstall'),
   // updates, housekeeping, feedback
   updateStatus: () => call('update_status'),
   updateCheck: (manual = true) => call('update_check', { manual }),

@@ -369,16 +369,14 @@ pub fn library_remove(m: M<'_>, req: RemoveReq) -> R<Value> {
 
 #[tauri::command]
 pub async fn pick_folder(app: AppHandle) -> Option<String> {
-    use tauri_plugin_dialog::DialogExt;
-    app.dialog().file().set_title(crate::i18n::tr("dialog.pick_folder", &[])).blocking_pick_folder().map(|p| p.to_string())
+    crate::file_window::file_window(&app, crate::i18n::tr("dialog.pick_folder", &[])).blocking_pick_folder().map(|p| p.to_string())
 }
 
 /// Choose the PLE table file yourself (issue #62): the GGUF that holds `per_layer_token_embd.weight`,
 /// usually the last shard of a multi-shard model. The caller validates it before using it.
 #[tauri::command]
 pub async fn pick_ple_file(app: AppHandle) -> Option<String> {
-    use tauri_plugin_dialog::DialogExt;
-    app.dialog().file().set_title(crate::i18n::tr("dialog.pick_ple_file", &[])).add_filter(crate::i18n::tr("dialog.gguf_filter", &[]), &["gguf"]).blocking_pick_file().map(|p| p.to_string())
+    crate::file_window::file_window(&app, crate::i18n::tr("dialog.pick_ple_file", &[])).add_filter(crate::i18n::tr("dialog.gguf_filter", &[]), &["gguf"]).blocking_pick_file().map(|p| p.to_string())
 }
 
 #[derive(Deserialize)]
@@ -612,6 +610,67 @@ pub struct FoundReq {
     root: String,
 }
 
+fn mock_pi_status(installed: bool) -> Value {
+    let platform = if cfg!(windows) { "windows-x64" } else if cfg!(target_os = "linux") { "linux-x64" } else { "unsupported" };
+    let version = "1.12.0";
+    let dir = if cfg!(windows) {
+        "C:\\Plinth\\components\\pi\\1.12.0\\windows-x64".to_string()
+    } else {
+        "/home/plinth/Plinth/components/pi/1.12.0/linux-x64".to_string()
+    };
+    let exe = if cfg!(windows) { format!("{}\\pi.exe", dir.replace('/', "\\")) } else { format!("{dir}/pi") };
+    let (name, size, sha) = if cfg!(windows) {
+        ("pi-windows-x64.zip", 62_104_500u64, "e5a6085dabaeb534bf3893efab2976c56513dc14b61434e8e70c62af624950ee")
+    } else {
+        ("pi-linux-x64.tar.gz", 59_087_655u64, "993e539ef8b49a0b90e6ea2bf343521af1f340917e4bbeef66c30b71711a0966")
+    };
+    json!({
+        "installed": installed,
+        "supported": platform != "unsupported",
+        "state": if installed { "installed" } else if platform == "unsupported" { "unsupported" } else { "not_installed" },
+        "pinned_version": version,
+        "version": if installed { json!(version) } else { Value::Null },
+        "exe": if installed { json!(exe) } else { Value::Null },
+        "dir": dir,
+        "component_dir": if cfg!(windows) { "C:\\Plinth\\components\\pi" } else { "/home/plinth/Plinth/components/pi" },
+        "platform": if platform == "unsupported" { Value::Null } else { json!(platform) },
+        "license": if installed { json!(format!("{}/{}", dir, "LICENSE")) } else { Value::Null },
+        "download_bytes": size,
+        "asset": { "name": name, "url": format!("https://github.com/earendil-works/pi/releases/download/v1.12.0/{name}"), "size": size, "sha256": sha },
+    })
+}
+
+#[tauri::command]
+pub fn pi_component_status(m: M<'_>) -> Value {
+    let installed = m.inner.lock().unwrap().pi_installed;
+    mock_pi_status(installed)
+}
+
+#[tauri::command]
+pub fn pi_component_install(app: AppHandle, m: M<'_>) -> Value {
+    let task = m.next_id("pi");
+    let (mm, t) = (m.inner().clone(), task.clone());
+    tauri::async_runtime::spawn(async move {
+        for i in 0..=5 {
+            let _ = app.emit("task://progress", json!({ "task_id": t, "kind": "pi", "step": "download", "state": "running", "pct": i as f64 / 5.0, "message": "Installing Pi (demo)", "ts_ms": now_ms() }));
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        }
+        mm.inner.lock().unwrap().pi_installed = true;
+        let status = mock_pi_status(true);
+        let _ = app.emit("task://progress", json!({ "task_id": t, "kind": "pi", "step": "download", "state": "done", "pct": 1.0, "message": "Pi installed (demo)", "status": status, "ts_ms": now_ms() }));
+    });
+    json!({ "task_id": task })
+}
+
+#[tauri::command]
+pub fn pi_component_uninstall(m: M<'_>) -> Value {
+    let mut g = m.inner.lock().unwrap();
+    let removed = g.pi_installed;
+    g.pi_installed = false;
+    let status = mock_pi_status(false);
+    json!({ "removed": removed, "status": status })
+}
+
 /// In the mock backend a found build always passes its start-up test: the real test runs the program.
 #[tauri::command]
 pub fn engine_use_found(m: M<'_>, req: FoundReq) -> R<Value> {
@@ -747,6 +806,14 @@ fn settings_view(s: &Value) -> Value {
     // The plan the download would walk, worked out from the order the screen shows, so a demo reorder reads back the
     // way the real settings file's `source_plan` does (0.1.8 network card).
     out["source_plan"] = source_plan_of(&out);
+    if out.get("github_token").is_none() {
+        out["github_token"] = json!({
+            "saved": false,
+            "source": "anonymous",
+            "can_save": true,
+            "token_page": "https://github.com/settings/personal-access-tokens/new"
+        });
+    }
     out
 }
 
@@ -1155,6 +1222,71 @@ pub fn settings_set(app: AppHandle, m: M<'_>, req: SettingsReq) -> Value {
     out
 }
 
+#[derive(Deserialize)]
+pub struct GithubTokenSaveReq {
+    #[serde(default)]
+    pub token: String,
+}
+
+/// Demo backend: save the GitHub token as a flag only, like the real page never receives the value again.
+#[tauri::command]
+pub fn github_token_save(m: M<'_>, req: GithubTokenSaveReq) -> R<Value> {
+    let token = req.token.trim();
+    if token.is_empty() || token.len() > 512 || !token.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+        return Err(err(Code::GithubTokenInvalid, &[]));
+    }
+    let out = {
+        let mut g = m.inner.lock().unwrap();
+        g.settings["github_token"] = json!({
+            "saved": true,
+            "source": "saved",
+            "can_save": true,
+            "token_page": "https://github.com/settings/personal-access-tokens/new"
+        });
+        g.settings["github_token"].clone()
+    };
+    m.save_settings();
+    Ok(out)
+}
+
+#[tauri::command]
+pub fn github_token_remove(m: M<'_>) -> R<Value> {
+    let out = {
+        let mut g = m.inner.lock().unwrap();
+        g.settings["github_token"] = json!({
+            "saved": false,
+            "source": "anonymous",
+            "can_save": true,
+            "token_page": "https://github.com/settings/personal-access-tokens/new"
+        });
+        g.settings["github_token"].clone()
+    };
+    m.save_settings();
+    Ok(out)
+}
+
+/// Demo answer for the `/rate_limit` test: no request leaves the machine.
+#[tauri::command]
+pub fn github_token_test(m: M<'_>) -> R<Value> {
+    let g = m.inner.lock().unwrap();
+    let gt = &g.settings["github_token"];
+    let source = gt["source"].as_str().unwrap_or("anonymous");
+    let (limit, remaining) = if source == "anonymous" { (60, 59) } else { (5000, 4999) };
+    Ok(json!({
+        "ok": true,
+        "source": gt["source"].clone(),
+        "saved": gt["saved"].clone(),
+        "can_save": gt["can_save"].clone(),
+        "token_page": gt["token_page"].clone(),
+        "status": 200,
+        "token_invalid": false,
+        "anonymous_fallback": false,
+        "limit": limit,
+        "remaining": remaining,
+        "reset_at": now_ms() / 1000 + 3600,
+    }))
+}
+
 /// The settings a patch makes: the stored object with the secret flags, the merged patch, the person's own network
 /// order (0.1.8 network card) and the active library root (issue #125). Saving it and answering with it are
 /// `settings_set`'s.
@@ -1251,20 +1383,6 @@ pub fn logs_tail(m: M<'_>, req: TailReq) -> Vec<crate::mock::LogLine> {
     g.logs.iter().skip(skip).cloned().collect()
 }
 
-#[derive(Deserialize)]
-pub struct ChatReq {
-    messages: Vec<Value>,
-}
-
-#[tauri::command]
-pub fn chat_send(app: AppHandle, m: M<'_>, req: ChatReq) -> String {
-    let id = m.next_id("chat");
-    let prompt = req.messages.iter().rev().find(|x| x["role"] == "user").and_then(|x| x["content"].as_str()).unwrap_or("").to_string();
-    let (mm, i) = (m.inner().clone(), id.clone());
-    tauri::async_runtime::spawn(async move { run::run_chat(app, mm, i, prompt).await });
-    id
-}
-
 /// The mock's composer capability (issue #239): the demo instance is a native pack, so the demo page can attach a
 /// picture and the walkthrough scripts can stage a composer without a real engine. `mock_vision: false` in the mock's
 /// settings answers like a text-only model, which the proofs use for the "switch to a vision model" refusal.
@@ -1280,17 +1398,8 @@ pub fn chat_capabilities(m: M<'_>) -> R<Value> {
         "multimodal": if !running { Value::Null } else if vision { json!({ "understands_images": true, "turned_off": false, "projector_present": false, "projector_fetchable": false, "kind": "native_pack", "projector": null }) } else { text_only },
         "model": inst.name,
         "file": inst.file,
+        "tools": { "supported": Value::Null, "why": "not_reported" },
     }))
-}
-
-#[derive(Deserialize)]
-pub struct IdReq {
-    id: String,
-}
-
-#[tauri::command]
-pub fn chat_cancel(m: M<'_>, req: IdReq) {
-    m.inner.lock().unwrap().chat_cancel.insert(req.id);
 }
 
 

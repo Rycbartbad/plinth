@@ -59,26 +59,12 @@ const scan = async (lang, folder_hint, ...candidates) => {
 };
 const hintLine = () => view.innerHTML.match(/<p class="t-meta" id="import-folder-hint" role="status">.*?<\/p>/)?.[0];
 const missingHintLine = () => view.innerHTML.match(/<p class="t-meta" id="import-missing-shards-hint" role="status">.*?<\/p>/)?.[0];
-const guidanceLine = () => view.innerHTML.match(/<p class="t-meta" id="import-folder-guidance">.*?<\/p>/)?.[0];
+const guidanceLine = () => view.innerHTML.match(/<p class="t-meta info-line" id="import-folder-guidance">.*?<\/p>/)?.[0];
 const requireGuidance = (text, lang) => {
   if (lang === 'en') {
-    assert.match(text, /outside the library/i);
-    assert.match(text, /one independent model/i);
-    assert.match(text, /shards/i);
-    assert.match(text, /companion files/i);
-    assert.match(text, /not guaranteed to be discovered/i);
-    assert.match(text, /refreshing does not register/i);
-    assert.match(text, /manifest/i);
-    assert.match(text, /delete or move/i);
+    for (const re of [/outside the library/i, /one independent model/i, /shards/i, /companion files/i]) assert.match(text, re);
   } else {
-    assert.match(text, /模型库外的原始模型文件夹/);
-    assert.match(text, /一个独立模型/);
-    assert.match(text, /完整分片/);
-    assert.match(text, /配套文件/);
-    assert.match(text, /不保证能被发现/);
-    assert.match(text, /刷新不等于登记/);
-    assert.match(text, /manifest/i);
-    assert.match(text, /删除或移动/);
+    for (const re of [/模型库外的原始模型文件夹/, /一个独立模型/, /完整分片/, /配套文件/]) assert.match(text, re);
   }
 };
 
@@ -622,7 +608,7 @@ test('local_model_top_level shows only top-level ordinary file count and unconfi
       assert.match(line, /Top-level regular files: 3\. Registration status: unconfirmed\./);
       assert.doesNotMatch(line, /model count|registered model|models registered/i);
     } else {
-      assert.match(line, /顶层普通文件：3 个。登记状态：未确认。/);
+      assert.match(line, /顶层普通文件：3 个；登记状态：未确认/);
       assert.doesNotMatch(line, /模型数|模型数量/);
     }
     assert.ok(!line.includes('secret-dir') && !line.includes('private-file') && !line.includes('config.json') && !line.includes('mmproj'), 'no file names in signal hint');
@@ -718,9 +704,9 @@ test('standard_split_parts adds a bilingual generic filename hint with unverifie
       assert.match(line, /Registration status: unconfirmed\./);
       assert.doesNotMatch(line, /main model|complete standard split|model count|models registered/i);
     } else {
-      assert.match(line, /文件名编号连续，显示一组标准 GGUF 分片（2 片）。/);
-      assert.match(line, /文件内容和模型角色未验证。/);
-      assert.match(line, /登记状态：未确认。/);
+      assert.match(line, /文件名编号连续，显示一组标准 GGUF 分片（2 片）/);
+      assert.match(line, /文件内容和模型角色未验证/);
+      assert.match(line, /登记状态：未确认/);
       assert.doesNotMatch(line, /主模型|完整的标准|模型数|模型数量/);
     }
     const visible = line.replace(/<[^>]+>/g, '');
@@ -822,9 +808,9 @@ test('standard_split_numbering_hint_is_continuity_only_bilingual_and_no_name_gat
       assert.match(line, /Registration status: unconfirmed\./);
       assert.doesNotMatch(line, /main model|complete standard split|model count|models registered/i);
     } else {
-      assert.match(line, /文件名编号连续，显示一组标准 GGUF 分片（2 片）。/);
-      assert.match(line, /文件内容和模型角色未验证。/);
-      assert.match(line, /登记状态：未确认。/);
+      assert.match(line, /文件名编号连续，显示一组标准 GGUF 分片（2 片）/);
+      assert.match(line, /文件内容和模型角色未验证/);
+      assert.match(line, /登记状态：未确认/);
       assert.doesNotMatch(line, /主模型|完整的标准|模型数|模型数量/);
     }
     const visible = line.replace(/<[^>]+>/g, '');

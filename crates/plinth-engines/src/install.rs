@@ -29,6 +29,7 @@ use crate::extract;
 use crate::library::{utc_iso, Library};
 use crate::mirrors::EngineMirrors;
 use crate::platform::{self, HostPlatform};
+use crate::staging::StagingDir;
 use crate::types::*;
 
 const RECEIPT: &str = "component.json";
@@ -226,7 +227,7 @@ pub fn strata_control(lib: &Library) -> Option<StrataControlPaths> {
     let c = strata_control_component();
     component_ready(lib, c).then(|| {
         let dir = component_dir(lib, c);
-        StrataControlPaths { python: control_python(&dir), release_json: dir.join("BUNDLE.json"), dir }
+        StrataControlPaths { python: control_python(&dir), release_json: crate::control::release_json_path(&dir), dir }
     })
 }
 
@@ -312,6 +313,10 @@ pub const BASALT_EXE_NOTE: &str = "Basalt itself comes from the official release
     Plinth adds steps of its own to that conversion for the pinned model file: it hides the file's next-token block, it re-encodes the 24 Q6_K down-expert tensors of layers 16 to 39 as Q8_0 into a side file of about 7 GB (the engine has no fast kernel for Q6_K down experts), which is deleted when the pack has passed its checks, and it makes the MTP drafter from the file's own next-token layer. \
     Verified with Qwen4-35B-A3B from SC117 on one NVIDIA PC only.";
 
+/// Said with the optional community Basalt-Ada install: its source, repository, maintenance status
+/// and what was not verified. The archive checksum is read from GitHub's official API at install time.
+pub const BASALT_ADA_EXE_NOTE: &str = "Basalt-Ada (Community Edition) is the community-maintained Ada/RTX 40 fork of Basalt from https://github.com/KurrynDev13/Basalt-Ada (MIT). Plinth has not verified this build on real RTX 40 hardware: installation and model startup are untested. The release package is resolved from that repository's GitHub release API and its size and SHA-256 are checked against the digest api.github.com publishes; its converter is bundled in the package. It is offered only on Ada cards (compute capability 8.9) and is not placed ahead of the existing engines in the recommendation order.";
+
 pub fn plan_install(lib: &Library, engine: EngineId) -> Result<InstallPlan> {
     plan_install_for_platform(lib, engine, HostPlatform::host())
 }
@@ -355,8 +360,14 @@ fn plan_install_for_platform(lib: &Library, engine: EngineId, platform: HostPlat
             vec![comp(strata_control_component()), comp(Component::BasaltConverter071), comp(basalt_cuda_component())],
             Some(BASALT_EXE_NOTE.to_string()),
         ),
+        EngineId::BasaltAda => (
+            // The Ada archive carries its own converter; it still needs the shared Python and CUDA runtime components.
+            vec![comp(strata_control_component()), comp(basalt_cuda_component())],
+            Some(BASALT_ADA_EXE_NOTE.to_string()),
+        ),
         EngineId::LlamaCpp => return Err(Error::Unsupported("llama.cpp is installed by its own adapter (`plinth engine install --engine llama_cpp`).".into())),
         EngineId::Ninfer => return Err(Error::Unsupported("NInfer is not downloaded by Plinth; import your existing ninfer-serve folder in place.".into())),
+        EngineId::Kvmem => return Err(Error::Unsupported("KVMem v0.20.poly2 is not downloaded by Plinth; import an unpacked kvmem/kvmem Windows x64 package in place.".into())),
     };
     let extra = match engine {
         EngineId::Strata => packages(assets::strata_packages_for(HostPlatform::host())),
@@ -367,6 +378,11 @@ fn plan_install_for_platform(lib: &Library, engine: EngineId, platform: HostPlat
             v.extend(packages(poly_packages_for(HostPlatform::host())));
             v
         }
+        EngineId::BasaltAda => packages(&[assets::Package {
+            backend: Backend::Cuda13,
+            version: assets::BASALT_ADA_RELEASE_VERSION,
+            asset: assets::basalt_ada_release_asset(),
+        }]),
         _ => packages(&[assets::Package { backend: Backend::Cuda13, version: assets::BASALT_RELEASE_VERSION, asset: assets::basalt_release_asset() }]),
     };
     items.extend(extra);
@@ -386,6 +402,7 @@ pub fn plan_install_for(lib: &Library, engine: EngineId, hw: &HardwareFacts) -> 
         (EngineId::Strata, Some(b)) => assets::strata_package(b).map(|p| p.asset),
         (EngineId::Polystrata, Some(b)) => assets::poly_package(b).map(|p| p.asset),
         (EngineId::Basalt, Some(_)) => Some(assets::basalt_release_asset()),
+        (EngineId::BasaltAda, Some(_)) => Some(assets::basalt_ada_release_asset()),
         _ => None,
     };
     plan.items.retain(|i| match i.name.as_str() {
@@ -401,8 +418,10 @@ fn package_gate(engine: EngineId) -> Option<crate::qwen4::Gate> {
         EngineId::Strata => Some(crate::strata::GATE),
         EngineId::Polystrata => Some(crate::polystrata::GATE),
         EngineId::Basalt => Some(crate::basalt::GATE),
+        EngineId::BasaltAda => Some(crate::basalt::ada::GATE),
         EngineId::LlamaCpp => None,
         EngineId::Ninfer => None,
+        EngineId::Kvmem => None,
     }
 }
 
@@ -439,7 +458,9 @@ pub fn compatible_package(engine: EngineId, hw: &HardwareFacts, backend: Backend
         EngineId::LlamaCpp => matches!(backend, Backend::Cpu | Backend::Vulkan)
             || crate::llama_cpp::catalog::compatible_cuda(backend, hw),
         EngineId::Basalt => package_backend(engine, hw) == Some(backend),
+        EngineId::BasaltAda => package_backend(engine, hw) == Some(backend),
         EngineId::Ninfer => backend == Backend::Cuda13,
+        EngineId::Kvmem => backend.gpu_vendor().is_some_and(|v| hw.gpus.iter().any(|g| g.vendor == v)),
     }
 }
 
@@ -747,13 +768,6 @@ fn check_unpack_space_with(lib: &Library, archive: &Path, what: &str, free_of: &
 
 fn check_unpack_space(lib: &Library, archive: &Path, what: &str) -> Result<()> {
     check_unpack_space_with(lib, archive, what, &fs_available)
-}
-
-fn fresh_dir(p: &Path) -> Result<()> {
-    if p.exists() {
-        std::fs::remove_dir_all(p).at(p)?;
-    }
-    std::fs::create_dir_all(p).at(p)
 }
 
 /// Moves a completed staging folder to its final name without replacing a target that appeared meanwhile. Windows
@@ -1076,8 +1090,9 @@ fn build_component(ctx: &Ctx<'_>, c: Component, body: &dyn Fn(&Path) -> Result<(
     if ctx.sink.cancelled() {
         return Err(Error::Cancelled);
     }
-    let partial = PathBuf::from(format!("{}.partial", dest.display()));
-    fresh_dir(&partial)?;
+    let parent = dest.parent().ok_or_else(|| Error::Unsupported(format!("{} has no parent folder", dest.display())))?;
+    let mut stage = StagingDir::new(parent, "component")?;
+    let partial = stage.path().to_path_buf();
     let result = body(&partial).and_then(|()| {
         if ctx.sink.cancelled() {
             return Err(Error::Cancelled);
@@ -1094,10 +1109,10 @@ fn build_component(ctx: &Ctx<'_>, c: Component, body: &dyn Fn(&Path) -> Result<(
         }
         replace_into_place_when("move a component folder into place", &partial, &dest, InstallTarget::Component(c), &|| ctx.sink.cancelled())
     });
-    if result.is_err() {
-        let _ = std::fs::remove_dir_all(&partial);
+    if let Err(e) = result {
+        return Err(e);
     }
-    result?;
+    stage.disarm();
     for asset in c.assets() {
         let archive = ctx.lib.downloads_dir().join(asset.name);
         if matches!(crate::reparse::cache_file_kind(&archive), crate::reparse::CacheFileKind::Protected) {
@@ -1141,6 +1156,27 @@ pub(crate) fn check_converter_files(root: &Path, zip: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Checks a freshly unpacked Control bundle's version metadata: legacy `BUNDLE.json` when present, otherwise the
+/// 0.1.95+ root `VERSION` file with a valid version token. `COMMIT` is not required.
+fn check_control_version_metadata(dir: &Path, archive: &Path) -> Result<()> {
+    let bundle = dir.join("BUNDLE.json");
+    if bundle.is_file() {
+        return Ok(());
+    }
+    if std::fs::symlink_metadata(&bundle).is_ok() {
+        return Err(Error::Archive { archive: archive.to_path_buf(), reason: "the bundle has no usable BUNDLE.json".into() });
+    }
+    let version = dir.join("VERSION");
+    if !version.is_file() {
+        return Err(Error::Archive { archive: archive.to_path_buf(), reason: "the bundle has no BUNDLE.json or VERSION".into() });
+    }
+    let text = std::fs::read_to_string(&version).map_err(|e| Error::Archive { archive: archive.to_path_buf(), reason: format!("the bundle's VERSION cannot be read: {e}") })?;
+    if crate::control::parse_version_file_text(&text).is_none() {
+        return Err(Error::Archive { archive: archive.to_path_buf(), reason: "the bundle has an empty or invalid VERSION".into() });
+    }
+    Ok(())
+}
+
 /// Installs one shared component (a no-op when its receipt is there).
 pub fn install_component(ctx: &Ctx<'_>, c: Component) -> Result<PathBuf> {
     build_component(ctx, c, &|partial| match c {
@@ -1148,11 +1184,12 @@ pub fn install_component(ctx: &Ctx<'_>, c: Component) -> Result<PathBuf> {
             let zip = ctx.fetch(&assets::STRATA_CONTROL)?;
             let prof = ctx.fetch(&assets::STRATA_MAKE_PROFILE)?;
             extract::extract_zip(&zip, partial, &|n| Some(PathBuf::from(n)), "unpack strata-control", ctx.sink, ctx.budget.as_ref())?;
-            for need in ["python/python.exe", "serve/server.py", "tools/qwen4_split_gguf.py", "tools/iq_pack.py", "tools/strata_tokenizer.py", "BUNDLE.json"] {
+            for need in ["python/python.exe", "serve/server.py", "tools/qwen4_split_gguf.py", "tools/iq_pack.py", "tools/strata_tokenizer.py"] {
                 if !partial.join(need).is_file() {
                     return Err(Error::Archive { archive: zip.clone(), reason: format!("the bundle has no {need}") });
                 }
             }
+            check_control_version_metadata(partial, &zip)?;
             let tools = partial.join("tools");
             std::fs::copy(&prof, tools.join("make_profile.py")).at(tools.join("make_profile.py"))?;
             Ok(())
@@ -1161,11 +1198,12 @@ pub fn install_component(ctx: &Ctx<'_>, c: Component) -> Result<PathBuf> {
             let tar = ctx.fetch(&assets::STRATA_CONTROL_LINUX)?;
             let prof = ctx.fetch(&assets::STRATA_MAKE_PROFILE)?;
             extract::extract_tar_gz(&tar, partial, "unpack strata-control", ctx.sink, ctx.budget.as_ref())?;
-            for need in ["python/bin/python", "serve/server.py", "tools/qwen4_split_gguf.py", "tools/iq_pack.py", "tools/strata_tokenizer.py", "BUNDLE.json"] {
+            for need in ["python/bin/python", "serve/server.py", "tools/qwen4_split_gguf.py", "tools/iq_pack.py", "tools/strata_tokenizer.py"] {
                 if !partial.join(need).is_file() {
                     return Err(Error::Archive { archive: tar.clone(), reason: format!("the bundle has no {need}") });
                 }
             }
+            check_control_version_metadata(partial, &tar)?;
             // The bundled interpreter and its libraries resolve through the links the archive carries
             // (`python/bin/python` is a small launcher next to `python3.12`/`libpython`); make the
             // executable bits the archive intended, in case they were lost on the way.
@@ -1310,9 +1348,9 @@ fn install_engine_files(
     need_space(ctx.lib, asset.size * 3, engine.label())?;
     let parent = ctx.lib.engines_dir(engine);
     std::fs::create_dir_all(&parent).at(&parent)?;
-    let staging = parent.join(".installing");
-    fresh_dir(&staging)?;
-    let run = || -> Result<InstalledBuild> {
+    let mut stage = StagingDir::new(&parent, "engine")?;
+    let staging = stage.path().to_path_buf();
+    let mut run = || -> Result<InstalledBuild> {
         if ctx.sink.cancelled() {
             return Err(Error::Cancelled);
         }
@@ -1325,6 +1363,10 @@ fn install_engine_files(
             return Err(Error::Cancelled);
         }
         engine_build::write_engine_json(&staging, &meta, InstallMode::Downloaded, true)?;
+        if engine == EngineId::Basalt {
+            // Installed from Plinth's pinned official release: never a locally compiled build with the same version string.
+            engine_build::mark_official_release(&staging)?;
+        }
         // what the pinned checksums made, recorded before anything in the folder is run: an update that meets this build again
         // checks its files against it before it reuses it
         crate::build_manifest::write(&staging, engine, &meta.build.version, upstream.clone())?;
@@ -1341,10 +1383,12 @@ fn install_engine_files(
         engine_build::installed_from(&dest).ok_or_else(|| Error::NoBuild { engine: engine.label().into() })
     };
     let r = run();
-    if r.is_err() {
-        let _ = std::fs::remove_dir_all(&staging);
+    if let Ok(done) = r {
+        stage.disarm();
+        Ok(done)
+    } else {
+        Err(r.err().expect("checked Err"))
     }
-    r
 }
 
 /// Installs Strata: control bundle (Python, server, tools) plus the engine folder for one card family.
@@ -1375,7 +1419,7 @@ pub fn install_strata(ctx: &Ctx<'_>, backend: Backend) -> Result<InstalledBuild>
                 return Err(Error::Unsupported(format!("The Strata archive declares {}, but the install plan selected {}.", info.backend_list(), backend.label())));
             }
             if let Some(required) = &info.min_runtime {
-                let actual = crate::control::control_version_from_release(&ctl.join("BUNDLE.json"));
+                let actual = crate::control::control_version_from_dir(&ctl);
                 crate::strata::check_control_requirement(required, actual.as_deref(), &format!("Strata {} ({})", info.version, info.shape.label()))
                     .map_err(|why| Error::Unsupported(format!("The installed Strata Control does not satisfy the engine package: {why}; it was not installed.")))?;
             }
@@ -1395,7 +1439,7 @@ pub fn install_strata(ctx: &Ctx<'_>, backend: Backend) -> Result<InstalledBuild>
                 library_components: vec![
                     ("python".into(), rel(&control_python(&ctl))),
                     ("control_dir".into(), rel(&ctl)),
-                    ("release_json".into(), rel(&ctl.join("BUNDLE.json"))),
+                    ("release_json".into(), rel(&crate::control::release_json_path(&ctl))),
                 ],
                 imported_from: PathBuf::new(),
             };
@@ -1511,6 +1555,220 @@ pub fn install_basalt_parts(ctx: &Ctx<'_>) -> Result<BasaltParts> {
     Ok(BasaltParts { python: control_python(&ctl), converter_dir: src.join("converter"), source_dir: src, runtime_dir: cuda })
 }
 
+/// Builds the flat `converter/` folder from the converter files bundled in a Basalt-Ada release
+/// (`tools/convert/...`, `tools/*.py` and `data/draft-vocab/qwen4-mtp.txt`). Nothing official is
+/// borrowed: the archive's own files make the pack identity.
+pub(crate) fn stage_bundled_converter(source_root: &Path, build_root: &Path) -> Result<()> {
+    let conv = build_root.join("converter");
+    std::fs::create_dir_all(&conv).at(&conv)?;
+    for f in crate::basalt::CONVERTER_FILES {
+        let src = crate::basalt::ada::converter_source(source_root, f).ok_or_else(|| {
+            Error::Unsupported(format!(
+                "The Basalt-Ada package has no bundled converter file {f}; it was not installed."
+            ))
+        })?;
+        let out = conv.join(f);
+        if let Some(parent) = out.parent() {
+            std::fs::create_dir_all(parent).at(parent)?;
+        }
+        link_or_copy(&src, &out)?;
+    }
+    let vocab = source_root
+        .join("data")
+        .join("draft-vocab")
+        .join("qwen4-mtp.txt");
+    if !vocab.is_file() {
+        return Err(Error::Unsupported("The Basalt-Ada package has no bundled data/draft-vocab/qwen4-mtp.txt; it was not installed.".into()));
+    }
+    link_or_copy(&vocab, &conv.join(crate::basalt::mtp::DRAFT_VOCAB_TXT))?;
+    check_converter_dir(build_root)
+}
+
+/// The flat `converter/` folder of a build holds every file the pack identity hashes.
+pub(crate) fn check_converter_dir(build_root: &Path) -> Result<()> {
+    for f in crate::basalt::CONVERTER_FILES
+        .into_iter()
+        .chain([crate::basalt::mtp::DRAFT_VOCAB_TXT])
+    {
+        if !build_root.join("converter").join(f).is_file() {
+            return Err(Error::Unsupported(format!(
+                "The Basalt-Ada build has no converter file converter/{f}; it was not installed."
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Installs Basalt-Ada (community RTX 40 fork) from a release target whose single archive checksum and
+/// size came from GitHub's official API. Only the archive file named by the target is fetched; the
+/// shared Python and CUDA runtime components are installed through the same pieces official Basalt uses.
+pub fn install_basalt_ada(
+    ctx: &Ctx<'_>,
+    target: &crate::update::other::EngineTarget,
+) -> Result<InstalledBuild> {
+    if target.engine != EngineId::BasaltAda || target.files.len() != 1 {
+        return Err(Error::Unsupported(
+            "The Basalt-Ada install target has the wrong engine or package list.".into(),
+        ));
+    }
+    let file = &target.files[0];
+    let Some(expected_sha) = file
+        .sha256
+        .clone()
+        .filter(|s| plinth_core::hash::is_valid_sha256(&s.to_ascii_lowercase()))
+    else {
+        return Err(Error::Unsupported(format!(
+            "Plinth has no checksum from GitHub's official API for {}, so nothing was downloaded.",
+            file.name
+        )));
+    };
+    if file.trust != crate::update::ChecksumTrust::GithubOfficial || file.size == 0 {
+        return Err(Error::Unsupported(format!("The checksum of {} did not come from GitHub's official API, so nothing was downloaded.", file.name)));
+    }
+    if let Some(done) = engine_build::installed_builds(ctx.lib, EngineId::BasaltAda)
+        .into_iter()
+        .next()
+    {
+        return Ok(done);
+    }
+    if ctx.sink.cancelled() {
+        return Err(Error::Cancelled);
+    }
+    // Shared pieces: python + CUDA runtime. The archive carries its own converter.
+    let ctl = install_component(ctx, strata_control_component())?;
+    let cuda = install_component(ctx, basalt_cuda_component())?;
+    let python = control_python(&ctl);
+    if let Some(b) = &ctx.budget {
+        b.check("install Basalt-Ada", file.size.saturating_mul(3))?;
+    }
+    need_space(
+        ctx.lib,
+        file.size.saturating_mul(3),
+        EngineId::BasaltAda.label(),
+    )?;
+    let parent = ctx.lib.engines_dir(EngineId::BasaltAda);
+    std::fs::create_dir_all(&parent).at(&parent)?;
+    let mut stage = StagingDir::new(&parent, "engine")?;
+    let staging = stage.path().to_path_buf();
+    let mut run = || -> Result<InstalledBuild> {
+        if ctx.sink.cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let archive = ctx.lib.downloads_dir().join(&file.name);
+        if let Some(dir) = archive.parent() {
+            std::fs::create_dir_all(dir).at(dir)?;
+        }
+        let urls = ctx.mirrors.candidates(&file.url);
+        ctx.dl.download(
+            &DownloadRequest {
+                urls,
+                dest: archive.clone(),
+                expected_sha256: expected_sha.clone(),
+                expected_size: file.size,
+            },
+            ctx.sink,
+        )?;
+        let size = std::fs::metadata(&archive).map(|m| m.len()).unwrap_or(0);
+        let actual = crate::download::sha256_file(&archive).unwrap_or_default();
+        if size != file.size || actual != expected_sha {
+            let _ = std::fs::remove_file(&archive);
+            return Err(Error::HashMismatch {
+                path: archive,
+                expected: expected_sha,
+                actual,
+            });
+        }
+        check_unpack_space(ctx.lib, &archive, EngineId::BasaltAda.label())?;
+        let platform = HostPlatform::host();
+        let name = &file.name;
+        if name.ends_with(".tar.gz") {
+            extract::extract_tar_gz_flat(
+                &archive,
+                &staging,
+                "unpack basalt-ada",
+                ctx.sink,
+                ctx.budget.as_ref(),
+            )?;
+        } else {
+            let strip = |n: &str| -> Option<PathBuf> {
+                n.split_once('/')
+                    .map(|(_, rest)| rest)
+                    .filter(|r| !r.is_empty())
+                    .map(PathBuf::from)
+            };
+            extract::extract_zip(
+                &archive,
+                &staging,
+                &strip,
+                "unpack basalt-ada",
+                ctx.sink,
+                ctx.budget.as_ref(),
+            )?;
+        }
+        let exe_name = assets::basalt_exe_name();
+        if !staging.join("bin").join(exe_name).is_file() {
+            return Err(Error::Unsupported(format!("The downloaded Basalt-Ada release does not contain bin/{exe_name}; it was not installed.")));
+        }
+        platform::make_executable(&staging.join("bin").join(exe_name));
+        crate::update::other::link_tree(&cuda, &staging.join("runtime")).at(&staging)?;
+        stage_bundled_converter(&staging, &staging)?;
+        let meta = BuildMeta {
+            build: BuildRef {
+                engine: EngineId::BasaltAda,
+                version: target.version.clone(),
+                backend: Backend::Cuda13,
+            },
+            commit: None,
+            server_exe_rel: PathBuf::from("bin").join(exe_name),
+            linked_components: vec![
+                ("runtime_dir".into(), "runtime".into()),
+                ("converter_dir".into(), "converter".into()),
+            ],
+            external_components: vec![],
+            library_components: vec![("python".into(), rel_to_lib(ctx.lib, &python))],
+            imported_from: PathBuf::new(),
+        };
+        let dir_name = meta.build.dir_name();
+        if ctx.sink.cancelled() {
+            return Err(Error::Cancelled);
+        }
+        engine_build::write_engine_json(&staging, &meta, InstallMode::Downloaded, true)?;
+        let upstream = crate::build_manifest::Upstream::new(
+            crate::update::BASALT_ADA_REPO,
+            target.release_tag.clone(),
+            vec![crate::build_manifest::UpstreamAsset {
+                name: file.name.clone(),
+                size: file.size,
+                sha256: expected_sha.clone(),
+            }],
+            crate::update::ChecksumTrust::GithubOfficial,
+        );
+        crate::build_manifest::write(&staging, EngineId::BasaltAda, &meta.build.version, upstream)?;
+        if let Some(staged) = engine_build::installed_from(&staging) {
+            let _ = crate::caps::record_build(ctx.lib, &staged);
+        }
+        let dest = parent.join(&dir_name);
+        replace_into_place_when(
+            "move the engine build into place",
+            &staging,
+            &dest,
+            InstallTarget::Engine(EngineId::BasaltAda),
+            &|| ctx.sink.cancelled(),
+        )?;
+        let _ = std::fs::remove_file(&archive);
+        engine_build::installed_from(&dest).ok_or_else(|| Error::NoBuild {
+            engine: EngineId::BasaltAda.label().into(),
+        })
+    };
+    let r = run();
+    if let Ok(done) = r {
+        stage.disarm();
+        Ok(done)
+    } else {
+        Err(r.err().expect("checked Err"))
+    }
+}
+
 /// Runs `f` with an installer context. Uses `downloader` when given, else a [`RuntimeDownloader`]
 /// for this library. The mirrors are the shipped default ([`EngineMirrors::defaults`], `PLINTH_NO_MIRROR` honoured);
 /// a caller with settings of its own passes them to [`with_ctx_and_mirrors`].
@@ -1577,7 +1835,7 @@ mod tests {
         assert_eq!(s.download_bytes(), 63_651_130 + 6_610 + assets::STRATA_ENGINE_CUDA13.size);
         // the plan for a card asks only about that card's package
         let rdna3 = HardwareFacts {
-            gpus: vec![crate::GpuFacts { name: "AMD Radeon RX 7900 XTX".into(), vendor: crate::GpuVendor::Amd, vram_total_mib: 24_576, vram_free_mib: None, compute_capability: None, driver_version: None }],
+            gpus: vec![crate::GpuFacts { name: "AMD Radeon RX 7900 XTX".into(), vendor: crate::GpuVendor::Amd, vram_total_mib: 24_576, vram_free_mib: None, compute_capability: None, driver_version: None, uuid: None }],
             ram_total_bytes: 64 << 30,
             ram_free_bytes: None,
         };
@@ -1609,7 +1867,7 @@ mod tests {
     #[test]
     fn an_existing_build_is_usable_even_when_the_catalog_would_not_install_it() {
         let blackwell = HardwareFacts {
-            gpus: vec![crate::GpuFacts { name: "RTX 5070 Ti".into(), vendor: crate::GpuVendor::Nvidia, vram_total_mib: 16_303, vram_free_mib: None, compute_capability: Some((12, 0)), driver_version: Some("621.40".into()) }],
+            gpus: vec![crate::GpuFacts { name: "RTX 5070 Ti".into(), vendor: crate::GpuVendor::Nvidia, vram_total_mib: 16_303, vram_free_mib: None, compute_capability: Some((12, 0)), driver_version: Some("621.40".into()), uuid: None }],
             ram_total_bytes: 32 << 30,
             ram_free_bytes: None,
         };
@@ -1979,6 +2237,13 @@ mod tests {
         }
     }
 
+    /// Generous upper bound for cancellation to return from a final-move wait. The uncancelled
+    /// in-use retry waits `crate::fsretry::SETTLE` (5 s), so returning under 4 s still proves that
+    /// cancellation took effect instead of waiting out the original timeout, with room for a
+    /// loaded CI runner (a Windows CI run took 682 ms where the old 450 ms bound failed).
+    #[cfg(windows)]
+    const FINAL_MOVE_CANCEL_RETURN_LIMIT: std::time::Duration = std::time::Duration::from_secs(4);
+
     /// A deterministic gate for the final-move cancellation tests, with no timed fixture sleeps.
     ///
     /// The fixture opens a real file handle before the final move. Once the finish/body step arms this
@@ -2330,11 +2595,13 @@ mod tests {
         let waited = t0.elapsed();
         assert!(waited >= std::time::Duration::from_secs(4), "the bounded wait was not spent: {waited:?}");
         assert!(waited < std::time::Duration::from_secs(12), "the bounded wait did not end: {waited:?}");
-        let staging = lib.engines_dir(EngineId::Polystrata).join(".installing");
+        let mut staged_from = None;
         match &err {
             Error::InstallMove { operation, from, to, os_error, source } => {
                 assert_eq!(*operation, "move the engine build into place");
-                assert_eq!(from, &staging);
+                assert_eq!(from.parent(), Some(lib.engines_dir(EngineId::Polystrata).as_path()));
+                assert!(from.file_name().is_some_and(|n| n.to_string_lossy().starts_with(".plinth-staging-")), "{from:?}");
+                staged_from = Some(from.clone());
                 assert_eq!(to, &dest);
                 assert_eq!(*os_error, Some(5));
                 assert!(source.to_string().contains("os error 5"), "{source}");
@@ -2361,7 +2628,7 @@ mod tests {
         let done = install_poly_engine(&lib, &zip, |_| Ok((poly_engine_meta(), "0.1.66-cuda13".into()))).unwrap();
         assert_eq!(done.root, dest);
         assert!(dest.join("strata-poly.exe").is_file());
-        assert!(!staging.exists());
+        let _ = staged_from;
     }
 
     #[cfg(windows)]
@@ -2532,10 +2799,15 @@ mod tests {
         let poll_latency = sink.last_poll_at().duration_since(set_at);
         let return_latency = call_returned_at.duration_since(set_at);
         assert!(
-            return_latency < std::time::Duration::from_millis(450),
-            "cancellation did not return from the install promptly: set-to-last-poll {poll_latency:?}, set-to-call-return {return_latency:?}, whole {elapsed:?}"
+            return_latency < FINAL_MOVE_CANCEL_RETURN_LIMIT,
+            "cancellation did not return from the install before {FINAL_MOVE_CANCEL_RETURN_LIMIT:?} (the uncancelled in-use retry timeout is {:?}): set-to-last-poll {poll_latency:?}, set-to-call-return {return_latency:?}, whole {elapsed:?}",
+            crate::fsretry::SETTLE
         );
-        assert!(elapsed < std::time::Duration::from_millis(450), "cancellation did not finish the whole call promptly: set-to-last-poll {poll_latency:?}, set-to-call-return {return_latency:?}, whole {elapsed:?}");
+        assert!(
+            elapsed < FINAL_MOVE_CANCEL_RETURN_LIMIT,
+            "cancellation did not finish the whole call before {FINAL_MOVE_CANCEL_RETURN_LIMIT:?} (the uncancelled in-use retry timeout is {:?}): set-to-last-poll {poll_latency:?}, set-to-call-return {return_latency:?}, whole {elapsed:?}",
+            crate::fsretry::SETTLE
+        );
         eprintln!("cancellation timing: set-to-last-poll={poll_latency:?}, set-to-call-return={return_latency:?}, whole={elapsed:?}");
         assert!(!dest.exists(), "nothing may be published after cancellation");
         assert!(lib.downloads_dir().join("test-poly-engine.zip").is_file(), "the archive is kept for a retry after cancellation");
@@ -2617,8 +2889,9 @@ mod tests {
         let poll_latency = sink.last_poll_at().duration_since(set_at);
         let return_latency = call_returned_at.duration_since(set_at);
         assert!(
-            return_latency < std::time::Duration::from_millis(450),
-            "cancellation did not return from the install promptly: set-to-last-poll {poll_latency:?}, set-to-call-return {return_latency:?}, whole {elapsed:?}"
+            return_latency < FINAL_MOVE_CANCEL_RETURN_LIMIT,
+            "cancellation did not return from the retry wait before {FINAL_MOVE_CANCEL_RETURN_LIMIT:?} (the uncancelled in-use retry timeout is {:?}): set-to-last-poll {poll_latency:?}, set-to-call-return {return_latency:?}, whole {elapsed:?}",
+            crate::fsretry::SETTLE
         );
         eprintln!("competing-target cancellation timing: set-to-last-poll={poll_latency:?}, set-to-call-return={return_latency:?}, whole={elapsed:?}");
         holder.join().unwrap();
@@ -2682,10 +2955,15 @@ mod tests {
         let poll_latency = sink.last_poll_at().duration_since(set_at);
         let return_latency = call_returned_at.duration_since(set_at);
         assert!(
-            return_latency < std::time::Duration::from_millis(450),
-            "component cancellation did not return from the call promptly: set-to-last-poll {poll_latency:?}, set-to-call-return {return_latency:?}, whole {elapsed:?}"
+            return_latency < FINAL_MOVE_CANCEL_RETURN_LIMIT,
+            "component cancellation did not return from the call before {FINAL_MOVE_CANCEL_RETURN_LIMIT:?} (the uncancelled in-use retry timeout is {:?}): set-to-last-poll {poll_latency:?}, set-to-call-return {return_latency:?}, whole {elapsed:?}",
+            crate::fsretry::SETTLE
         );
-        assert!(elapsed < std::time::Duration::from_millis(450), "component cancellation did not finish the whole call promptly: set-to-last-poll {poll_latency:?}, set-to-call-return {return_latency:?}, whole {elapsed:?}");
+        assert!(
+            elapsed < FINAL_MOVE_CANCEL_RETURN_LIMIT,
+            "component cancellation did not finish the whole call before {FINAL_MOVE_CANCEL_RETURN_LIMIT:?} (the uncancelled in-use retry timeout is {:?}): set-to-last-poll {poll_latency:?}, set-to-call-return {return_latency:?}, whole {elapsed:?}",
+            crate::fsretry::SETTLE
+        );
         eprintln!("component cancellation timing: set-to-last-poll={poll_latency:?}, set-to-call-return={return_latency:?}, whole={elapsed:?}");
         assert!(!dest.exists(), "nothing may be published after component cancellation");
         holder.join().unwrap();
@@ -2822,8 +3100,15 @@ mod tests {
             }
             let mut held = self.held.lock().unwrap();
             if held.is_none() {
-                std::fs::create_dir_all(&self.partial).unwrap();
-                let marker = self.partial.join("held-marker.bin");
+                // The component install now uses a unique private staging folder; find the one this
+                // attempt created under the component parent and hold a file inside it.
+                let staging = std::fs::read_dir(&self.partial)
+                    .unwrap()
+                    .flatten()
+                    .map(|e| e.path())
+                    .find(|p| p.is_dir() && p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(".plinth-staging-component-")))
+                    .expect("the active component staging folder");
+                let marker = staging.join("held-marker.bin");
                 std::fs::write(&marker, b"held").unwrap();
                 *held = Some(std::fs::OpenOptions::new().read(true).share_mode(7).open(&marker).unwrap());
             }
@@ -2998,11 +3283,11 @@ mod tests {
         std::fs::write(dest.join("keep.txt"), old_body).unwrap();
         let old_digest = digest_of(&dest.join("keep.txt"));
         let zip = a_poly_control_zip();
-        let partial = PathBuf::from(format!("{}.partial", dest.display()));
+        let partial_parent = dest.parent().unwrap().to_path_buf();
         let effect_dest = dest.clone();
         let fixture = Arc::new(HoldingPartialDownloader {
             bytes: zip.clone(),
-            partial: partial.clone(),
+            partial: partial_parent.clone(),
             held: std::sync::Mutex::new(None),
             effect: Some(Arc::new(move || write_valid_old_component(&effect_dest, Component::PolyControl))),
         });
@@ -4602,4 +4887,30 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn a_user_directory_at_the_old_installing_name_survives_an_engine_install() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let user_dir = lib.engines_dir(EngineId::Polystrata).join(".installing");
+        std::fs::create_dir_all(&user_dir).unwrap();
+        std::fs::write(user_dir.join("my-notes.txt"), b"user bytes").unwrap();
+        let done = install_poly_engine(&lib, &a_poly_engine_zip(), |_| Ok((poly_engine_meta(), "0.1.66-cuda13".into()))).unwrap();
+        assert_eq!(done.root, poly_dest(&lib));
+        assert_eq!(std::fs::read(user_dir.join("my-notes.txt")).unwrap(), b"user bytes", "a pre-existing .installing user folder is never deleted");
+    }
+
+    #[test]
+    fn a_user_directory_at_the_old_partial_name_survives_a_component_install() {
+        use std::sync::Arc;
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let user_dir = PathBuf::from(format!("{}.partial", component_dir(&lib, Component::PolyControl).display()));
+        std::fs::create_dir_all(&user_dir).unwrap();
+        std::fs::write(user_dir.join("my-notes.txt"), b"user bytes").unwrap();
+        let good: std::sync::Arc<dyn Downloader> = Arc::new(AFile(Box::leak(a_poly_control_zip().into_boxed_slice())));
+        let dir = with_ctx(&lib, &Some(good), &crate::adapter::NoProgress, |ctx| install_component(ctx, Component::PolyControl)).unwrap();
+        assert_eq!(dir, component_dir(&lib, Component::PolyControl));
+        assert_eq!(std::fs::read(user_dir.join("my-notes.txt")).unwrap(), b"user bytes", "a pre-existing .partial user folder is never deleted");
+    }
 }

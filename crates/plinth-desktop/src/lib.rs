@@ -9,7 +9,9 @@ pub mod app_id;
 pub mod audio_contract;
 mod custom_engine_binding_menu;
 mod custom_engine_preview;
+mod file_window;
 pub mod i18n;
+pub mod office;
 pub mod release;
 pub mod single_instance;
 pub mod window_fit;
@@ -18,6 +20,8 @@ pub mod window_fit;
 mod catalog;
 #[cfg(feature = "mock-backend")]
 mod cmds;
+#[cfg(feature = "mock-backend")]
+mod mock_asr;
 #[cfg(feature = "mock-backend")]
 mod mock_audio;
 #[cfg(feature = "mock-backend")]
@@ -158,6 +162,9 @@ pub fn run() {
             cmds::prepare_plan,
             cmds::prepare_run,
             cmds::basalt_pack_run,
+            cmds::pi_component_status,
+            cmds::pi_component_install,
+            cmds::pi_component_uninstall,
             cmds::instance_start,
             cmds::instance_switch,
             cmds::instance_stop,
@@ -167,6 +174,9 @@ pub fn run() {
             cmds::metrics_history,
             cmds::settings_get,
             cmds::settings_set,
+            cmds::github_token_save,
+            cmds::github_token_remove,
+            cmds::github_token_test,
             cmds::network_diagnose,
             cmds::library_root_add,
             cmds::library_root_forget,
@@ -179,15 +189,43 @@ pub fn run() {
             cmds::model_settings_set,
             cmds::hub_call,
             cmds::logs_tail,
-            cmds::chat_send,
             cmds::chat_capabilities,
-            cmds::chat_cancel,
+            mock_asr::asr_dictation_start,
+            mock_asr::asr_dictation_audio,
+            mock_asr::asr_dictation_stop,
+            mock_asr::asr_dictation_cancel,
+            mock_asr::asr_status,
             mock_audio::audio_transcribe,
             mock_audio::audio_speech,
             mock_audio::audio_cancel,
             mock_audio::audio_hosts_status,
             mock_audio::audio_host_start,
             mock_audio::audio_host_stop,
+            mock_audio::live_status,
+            mock_audio::live_start,
+            mock_audio::live_stop,
+            mock_audio::live_append_audio,
+            mock_audio::live_send_text,
+            mock_audio::live_set_typing,
+            mock_audio::live_barge_in,
+            mock_audio::live_confirm,
+            mock_audio::live_component_status,
+            mock_audio::live_component_install,
+            mock_audio::live_setup_start,
+            mock_audio::live_setup_status,
+            mock_audio::live_model_download,
+            mock_audio::live_set_voice,
+            mock_audio::live_voice_download,
+            mock_audio::live_set_paths,
+            mock_audio::live_history_list,
+            mock_audio::live_history_get,
+            mock_audio::live_history_delete,
+            mock_audio::live_agents,
+            mock_audio::live_agent_connect,
+            mock_audio::live_agent_folder,
+            mock_audio::live_agent_access,
+            mock_audio::live_agent_draft,
+            mock_audio::live_agent_stop,
             cmds::mtp_status,
             cmds::mtp_check,
             cmds::mtp_plan,

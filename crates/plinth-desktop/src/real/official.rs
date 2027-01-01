@@ -116,6 +116,7 @@ fn trust_word(t: ChecksumTrust) -> &'static str {
     match t {
         ChecksumTrust::Pinned => "pinned",
         ChecksumTrust::SignedManifest => "signed_manifest",
+        ChecksumTrust::PublisherFeed => "publisher_feed",
         ChecksumTrust::GithubOfficial => "github_official",
         ChecksumTrust::MirrorOnly => "mirror_only",
         ChecksumTrust::Missing => "missing",
@@ -418,10 +419,7 @@ pub fn engine_official_cancel(app: A<'_>, req: CancelReq) -> R<Value> {
 /// ones the trusted checksum names.
 #[tauri::command]
 pub async fn pick_official_package(app: AppHandle) -> Option<String> {
-    use tauri_plugin_dialog::DialogExt;
-    app.dialog()
-        .file()
-        .set_title(crate::i18n::tr("dialog.pick_official_package", &[]))
+    crate::file_window::file_window(&app, crate::i18n::tr("dialog.pick_official_package", &[]))
         .add_filter(crate::i18n::tr("dialog.zip_filter", &[]), &["zip"])
         .blocking_pick_file()
         .map(|p| p.to_string())

@@ -75,10 +75,30 @@ jobs:
       - name: Build fake engine helper for adopted standard-benchmark unit tests
         run: cargo build -p plinth-engines --bin plinth_fake_engine
 
+      # The Strata Control version regression test runs the fake engine example beside its synthetic packages.
+      - name: Build fake Strata engine example for issue #742 regression test
+        run: cargo build -p plinth-engines --example fake_engine
+
+      # The desktop native-pack start tests run the fake Python engine (serve --config).
+      - name: Build fake Python engine example for desktop native-pack tests
+        run: cargo build -p plinth-engines --example fake_python
+
       - name: Unit tests of plinth-runtime, plinth-engines and plinth-cli
         env:
           PLINTH_TEST_PYTHON: ${{ steps.python.outputs.python-path }}
         run: cargo test -p plinth-runtime -p plinth-engines -p plinth-cli --lib
+
+      # Local speech recognition: the shared module's pinned-pack/hotword tests and the vendored TinyASR unit tests.
+      # No model files, network, audio device or Tauri build.
+      - name: Speech recognition module tests (plinth-asr, tinyasr)
+        run: cargo test -p plinth-asr -p tinyasr --lib
+
+      # The saved conversations: temporary folders only, no desktop build, no network. `grep` fails the step when no test ran.
+      - name: Saved conversations tests (plinth-chatstore)
+        shell: bash
+        run: |
+          cargo test -p plinth-chatstore --lib 2>&1 | tee "$RUNNER_TEMP/chatstore.log"
+          grep -E 'test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/chatstore.log"
 
       - name: Engine preview CLI tests (no engine, model, network or real user folders)
         run: |
@@ -94,6 +114,11 @@ jobs:
       # here on purpose: nothing in this file starts Python.
       - name: Engine order integration test (in-process, no engine or model)
         run: cargo test -p plinth-engines --test engine_order
+
+      # Issue #742 regression: legacy BUNDLE.json and 0.1.95+ VERSION-only Strata Control bundles, using synthetic
+      # packages, a loopback fake GitHub and the fake engine; no real download, model, GPU or user folder.
+      - name: Strata Control version regression test (synthetic packages, no GPU or model)
+        run: cargo test -p plinth-engines --test issue_742_control_version
 
       # The contract suite starts the fake helper (a real loopback process, fixed bytes) and checks
       # launch -> health -> one streaming chat -> one audio request -> stop -> the port is free. No
@@ -131,87 +156,145 @@ jobs:
       - name: Library gateway lock test (no engine, no GPU or model)
         run: cargo test -p plinth-engines --test instances_gateway_lock
 
+      # The Basalt update fixtures skip themselves if Python or `python -m venv` is missing and
+      # still report `ok`. Prove the setup Python 3.12 interpreter exists and can make a venv
+      # before running them, so a skipped fixture fails the job instead of passing green.
+      - name: Check setup Python and venv for Basalt update tests
+        shell: bash
+        env:
+          PLINTH_TEST_PYTHON: ${{ steps.python.outputs.python-path }}
+        run: |
+          test -f "$PLINTH_TEST_PYTHON"
+          "$PLINTH_TEST_PYTHON" --version
+          probe="$RUNNER_TEMP/plinth-basalt-venv-probe"
+          trap 'rm -rf "$probe"' EXIT
+          rm -rf "$probe"
+          "$PLINTH_TEST_PYTHON" -m venv --without-pip "$probe"
+          "$probe/Scripts/python.exe" -c "import sys, tomllib; assert sys.version_info[:2] == (3, 12), sys.version; print('Python 3.12 venv OK', sys.version)"
+
+      # Basalt update regressions from #772: the `basalt_update` filter runs the six synthetic
+      # update cases (converter hand-off, #618 environment-not-ready wording, the uv.lock repair
+      # matrix and cancellation during start-up). `basalt_v080_update` is the Windows-only CLI
+      # suite. Both use the fake engine example built above, a local fake GitHub and the setup
+      # Python; no real download, model, GPU or network. `--nocapture` exposes fixture-skip
+      # messages, which fail the step; the grep guards also refuse an empty pass and check that
+      # the named cases really ran.
+      - name: Basalt update integration tests (synthetic releases and local Python, no GPU or network)
+        shell: bash
+        env:
+          PLINTH_TEST_PYTHON: ${{ steps.python.outputs.python-path }}
+        run: |
+          cargo test -p plinth-engines --test engine_update basalt_update -- --nocapture 2>&1 | tee "$RUNNER_TEMP/engine_update_basalt.log"
+          grep -E 'test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/engine_update_basalt.log"
+          if grep -F 'is skipped' "$RUNNER_TEMP/engine_update_basalt.log"; then
+            echo "::error::an engine_update Basalt fixture was skipped"
+            exit 1
+          fi
+          for name in \
+            a_v080_basalt_update_checks_the_servers_python_against_uv_lock \
+            issue_618_basalt_update_env_not_ready_is_distinct_and_concise \
+            a_basalt_update_cancelled_during_the_startup_check_does_not_switch; do
+            grep -F "test $name ... ok" "$RUNNER_TEMP/engine_update_basalt.log"
+          done
+          cargo test -p plinth-cli --test basalt_v080_update -- --nocapture 2>&1 | tee "$RUNNER_TEMP/basalt_v080_update.log"
+          grep -E 'test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/basalt_v080_update.log"
+          if grep -F 'is skipped' "$RUNNER_TEMP/basalt_v080_update.log"; then
+            echo "::error::a basalt_v080_update CLI fixture was skipped"
+            exit 1
+          fi
+          grep -F 'test cli_update_blocks_on_locked_python_and_official_import_keeps_the_repair_files ... ok' "$RUNNER_TEMP/basalt_v080_update.log"
+          grep -F 'test cli_failed_update_repair_rollback_and_tamper_rejection ... ok' "$RUNNER_TEMP/basalt_v080_update.log"
+          grep -F 'test cli_referenced_build_guidance_points_to_the_real_source_folder_without_touching_it ... ok' "$RUNNER_TEMP/basalt_v080_update.log"
+
       # A check, not a build: it makes sure the desktop crate still compiles against the library
       # crates (a dependency bump or an API change in them can break it without breaking their tests).
       - name: Check that plinth-desktop compiles
         run: cargo check -p plinth-desktop
 
-      # Keep the production check above. Only related PRs also link the desktop
-      # library test harness. No GUI, OS credentials or live service in these tests.
-      - name: Check BYOK model listing and tickets on related PRs
+      # The demo backend is compiled by nothing else here. The screenshot and walk-through scripts in crates/plinth-desktop/tools
+      # need it, and it once broke unnoticed. Only plinth-desktop itself is checked again.
+      - name: Check that plinth-desktop compiles with the demo backend
+        run: cargo check -p plinth-desktop --features mock-backend
+
+      # The saved conversations and the saved cloud service: what is sent, where to, and that the key never shows. Servers on this
+      # machine, made-up keys and temporary folders only; no window, no real credential. No test run is a failure.
+      - name: Saved conversations and cloud service on related PRs
         if: github.event_name == 'pull_request'
         shell: node {0}
         run: |
-          const { execFileSync } = require('node:child_process')
-          const changed = execFileSync('git', ['diff', '--name-only', 'HEAD^1', 'HEAD', '--',
-            '.github/workflows/ci.yml', 'crates/plinth-desktop/src/real/byok.rs',
-            'crates/plinth-desktop/src/real/byok'], { encoding: 'utf8' })
+          const { execFileSync, spawnSync } = require('node:child_process')
+          const desktop = 'crates/plinth-desktop/src/real/'
+          const changed = execFileSync('git', ['diff', '--name-only', 'HEAD^1', 'HEAD', '--', '.github/workflows/ci.yml', 'crates/plinth-chatstore',
+            ...['chats.rs', 'chats', 'chat.rs', 'byok.rs', 'byok', 'cmds.rs', 'mod.rs', 'prepare*'].map((name) => desktop + name)], { encoding: 'utf8' })
           if (!changed) {
-            console.log('No BYOK or CI changes')
+            console.log('No changes to the saved conversations, the cloud service or CI')
             process.exit(0)
           }
-
-          const tests = [
-            'tests::one_explicit_bodyless_get_uses_only_the_saved_slot',
-            'tests::no_transport_after_denial_expiry_cancel_delete_or_rotation',
-            'tests::wait_releases_both_locks_and_late_rows_are_discarded',
-            'tests::provider_failures_redirects_and_secret_echoes_are_opaque',
-            'tests::timeout_drops_pending_transport_without_a_second_attempt',
-            'tickets::tests::only_originating_main_window_can_consume_once',
-            'tickets::tests::expired_cancelled_superseded_and_closed_tickets_never_prompt',
-            'tickets::tests::denial_or_changed_native_readback_consumes_the_ticket',
-            'tickets::tests::deletion_or_rotation_during_the_question_cannot_authorize_a_get',
-            'tickets::tests::cancellation_or_replacement_during_prompt_rejects_a_late_receipt',
-            'tickets::wire_tls::reviewed_listing_over_private_tls',
-            'tickets::tests::lifecycle_destroy_discards_in_flight_result',
-            'tickets::tests::lifecycle_destroy_during_confirmation_prevents_handoff',
-            'tickets::tests::lifecycle_replacing_same_handle_rejects_old_owner_and_late_destroy',
-            'tickets::tests::host_tickets_prepare_scope_exit_consumes_once',
-            'tickets::tests::host_tickets_cancel_and_destroy_reject_later_scope',
-            'tickets::tests::host_tickets_old_generation_destroy_does_not_revoke_new',
-            'tickets::tests::ticket_holder_send_sync_contract',
-          ].map(name => 'real::byok::turn::https::models::' + name)
-            .concat([
-              'real::byok::turn::https::wire_tls::host_confirmed_summary_reaches_private_tls_once_and_cancel_zero',
-              'real::byok::turn::https::wire_tls::edited_lf_unicode_summary_reaches_private_tls_body_once',
-              'real::byok::turn::https::wire_tls::controlled_tls_failures_count_connections_posts_and_never_retry',
-              'real::byok::turn::https::wire_tls::edited_lf_unicode_body_read_then_eof_without_response_is_uncertain_once_and_never_retries',
-              'real::byok::turn::https::wire_tls::edited_lf_unicode_truncated_200_response_body_is_uncertain_once_and_never_reuses_ticket',
-              'real::byok::turn::https::wire_tls::edited_lf_unicode_uncertain_first_then_reconfirmed_manual_resend_sends_only_new_body_once',
-              'real::byok::turn::https::wire_tls::edited_lf_unicode_uncertain_first_then_reconfirm_cancelled_sends_no_second_post',
-              'real::byok::turn::https::wire_tls::selected_previous_round_fixed_vector_display_and_single_json_post_body_match',
-              'real::byok::turn::https::wire_tls::round1_parsed_reply_builds_round2_selected_text_cancel_zero_post_then_fresh_ticket_exact_bytes',
-              'real::byok::turn::confirmation::tests::prewritten_previous_qa_confirmation_matches_utf16_units',
-              'real::byok::turn::confirmation::tests::prewritten_cleared_selection_confirmation_matches_utf16_units',
-              'real::byok::turn::confirmation::tests::prewritten_cancel_old_confirmation_matches_utf16_units',
-              'real::byok::turn::confirmation::tests::prewritten_reconfirm_edited_confirmation_matches_utf16_units',
-            ])
-            .concat([
-              'host_turns_require_verified_owner_token',
-              'host_turns_same_label_replacement_revokes_old_ticket',
-              'host_turns_tray_hide_cancel_close_and_destroy',
-              'host_turns_invalidation_during_confirmation_and_late_reply_discarded',
-              'host_turns_and_listing_tickets_are_isolated',
-              'host_turns_native_presenter_binds_one_selected_summary_and_owner',
-              'host_turns_native_presenter_rejects_cancel_tamper_and_window_loss',
-              'host_turns_native_presenter_rejects_receipt_for_another_summary',
-              'host_turns_native_presenter_discards_late_reply_after_window_loss',
-              'host_turns_wiring_attach_reuses_owner_and_replaces_old',
-              'host_turns_wiring_cancel_close_destroy_and_reopen',
-              'host_turns_wiring_keeps_listing_lifecycle_isolated',
-              'host_turns_wiring_modal_runs_outside_locks_and_destroy_cancels_it',
-              'completed_review_releases_slot_old_cancel_is_stale_and_next_turn_still_works',
-              'response_parser_and_next_round_confirmation_preserve_mixed_line_endings',
-              'round2_selected_reference_rejects_stale_or_single_cr_escape_receipt_then_cancel_needs_fresh_ticket',
-            ].map(name => 'real::byok::turn::tests::' + name))
-          const output = execFileSync('cargo', ['test', '--locked', '--offline', '-p', 'plinth-desktop',
-            '--lib', '--', '--exact', '--format', 'pretty', '--color', 'never', ...tests],
-            { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] })
-          console.log(output)
-          const lines = new Set(output.split(/\r?\n/))
-          for (const name of tests) {
-            if (!lines.has('test ' + name + ' ... ok')) throw new Error('Missing pass for ' + name)
+          // a chat with a model of this machine, through the real gateway and a stand-in engine
+          const local = ['real::prepare::tests::adopted_start_publishes_the_effective_explicit_projector',
+            'real::prepare::tests::poly_workbench::desktop_chat_bound_to_runner_after_peer_proof']
+          // what may never go missing, also when a test is renamed
+          const always = ['a_redirect_is_not_followed', 'tls::nothing_goes_to_a_service_whose_certificate_does_not_hold', 'nothing_is_sent_a_second_time',
+            'what_the_service_says_reaches_the_user_without_the_key', 'an_unknown_kind_of_error_never_shows_the_key',
+            'a_service_that_was_saved_again_is_chosen_again_before_anything_goes_to_it'].map((name) => 'real::chats::tests::' + name)
+          const { stdout, status, error } = spawnSync('cargo', ['test', '--locked', '--offline', '-p', 'plinth-desktop', '--lib', '--',
+            '--format', 'pretty', '--color', 'never', 'real::chats::', 'real::byok::', ...local],
+            { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'], maxBuffer: 64 * 1024 * 1024 })
+          console.log(stdout)
+          if (status !== 0) throw new Error(`The tests ended with ${error || status}`)
+          const lines = stdout.split(/\r?\n/)
+          for (const name of [...always, ...local]) {
+            if (!lines.includes('test ' + name + ' ... ok')) throw new Error('Missing pass for ' + name)
           }
+          for (const group of ['real::chats::', 'real::byok::']) {
+            const passed = lines.filter((line) => line.startsWith('test ' + group) && line.endsWith(' ... ok')).length
+            if (!passed) throw new Error('No test of ' + group + ' ran')
+            console.log(`${passed} tests of ${group} passed`)
+          }
+
+      # Plinth Live: the filtered desktop lib step above does not include real::live::. Run those
+      # Rust tests in the same Windows job (reusing the desktop test binary compiled above) when a
+      # PR touches Live or the paths its tests use. The two #[ignore] workstation tests need the real
+      # engine/model and stay skipped; a filter that matches no test is a failure, like chats/byok.
+      - name: Plinth Live tests on related PRs
+        if: github.event_name == 'pull_request'
+        shell: node {0}
+        run: |
+          const { execFileSync, spawnSync } = require('node:child_process')
+          const desktop = 'crates/plinth-desktop/'
+          const changed = execFileSync('git', ['diff', '--name-only', 'HEAD^1', 'HEAD', '--',
+            '.github/workflows/ci.yml',
+            'Cargo.toml',
+            'Cargo.lock',
+            desktop + 'Cargo.toml',
+            desktop + 'src/lib.rs',
+            ...['live', 'mod.rs', 'state.rs', 'engine.rs', 'hw.rs', 'library.rs', 'prepare.rs', 'qeng.rs', 'cmds.rs', 'errors.rs'].map((name) => desktop + 'src/real/' + name),
+          ], { encoding: 'utf8' })
+          if (!changed.trim()) {
+            console.log('No Plinth Live-related changes')
+            process.exit(0)
+          }
+          const { stdout, status, error } = spawnSync('cargo', ['test', '--locked', '--offline', '-p', 'plinth-desktop', '--lib', '--',
+            '--format', 'pretty', '--color', 'never', 'real::live::'],
+            { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'], maxBuffer: 64 * 1024 * 1024 })
+          console.log(stdout)
+          if (status !== 0) throw new Error(`The Plinth Live tests ended with ${error || status}`)
+          const lines = stdout.split(/\r?\n/)
+          const passed = lines.filter((line) => line.startsWith('test real::live::') && line.endsWith(' ... ok')).length
+          const ignored = lines.filter((line) => line.startsWith('test real::live::') && line.includes(' ... ignored')).length
+          for (const name of ['live_e2e_real_engine_voice_asks_hardware_tool_and_speaks_answer', 'live_e2e_real_engine_voice_asks_start_model_confirmation_then_starts']) {
+            if (!lines.some((line) => line.startsWith('test real::live::tests::' + name + ' ... ignored'))) throw new Error('Real-device test must stay ignored in CI: ' + name)
+          }
+          if (!passed) throw new Error('No test of real::live:: ran')
+          console.log(`${passed} tests of real::live:: passed; ${ignored} ignored`)
+
+      # Office files are read by the program started again (src/office.rs), so this needs the program itself. No window is opened.
+      - name: Office files on related PRs
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: |
+          git diff --quiet HEAD^1 HEAD -- .github/workflows/ci.yml Cargo.lock crates/plinth-desktop/src/office.rs crates/plinth-desktop/src/main.rs crates/plinth-desktop/tests/office.rs ||
+            cargo test --locked -p plinth-desktop --test office
 
       # NInfer is Windows-only: the library --lib step above does not select the desktop test
       # harness, and ninfer_review is an integration test that generates temp fixtures without
@@ -246,6 +329,9 @@ jobs:
           })
           const desktopFilters = [
             'ninfer',
+            // Basalt-Ada native `.basalt` pack planning/start on Ada and Blackwell cards
+            'ada_native_basalt_pack_plans_and_starts_with_the_fake_engine',
+            'blackwell_native_basalt_pack_plans_and_starts_with_official_basalt',
             // Saved-instance build-selection regressions in real::prepare::tests
             'saved_instance',
             'strata_default_plan_and_prepare_reuse_the_ready_build_while_pins_stay_exact',

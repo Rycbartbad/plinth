@@ -1,12 +1,23 @@
 // Engine updates (Settings card and the note in the workspace engine list).
 // The backend sends codes and fields only (engupd.rs); every sentence is worded here from the catalogs.
-import { esc, ico, toast, bad, fmtGb, confirmDialog, patchBar, ENGINE_NAME, ENGINE_BADGE, ENGINE_ICON } from './util.js';
+import { esc, ico, toast, bad, fmtGb, confirmDialog, patchBar, ENGINE_NAME, ENGINE_BADGE, ENGINE_ICON, msgHtml } from './util.js';
 import { S } from './store.js';
 import { api } from './api.js';
-import { t, th, ta, raw, msgText, fmtDateTime } from './i18n.js';
+import { t, th, ta, raw, msgText, fmtDateTime, sentences } from './i18n.js';
 
 const L = { checking: false, error: null };
-const ORDER = ['llama_cpp', 'strata', 'polystrata', 'basalt'];
+const ORDER = ['llama_cpp', 'strata', 'polystrata', 'basalt', 'basalt_ada'];
+
+/** The Ada card rule shared with the Engines page: Basalt-Ada is offered only on compute capability 8.9. */
+function adaCard() {
+  const hint = S.hw?.native_basalt_engine;
+  if (hint === 'basalt_ada') return true;
+  if (hint === 'basalt') return false;
+  const gpus = Array.isArray(S.hw?.gpus) ? S.hw.gpus : null;
+  if (!gpus) return true;
+  const primary = gpus.find((g) => !g.virtual_display) || gpus[0];
+  return String(primary?.cuda_cc || '') === '8.9';
+}
 
 const eng = (id) => S.engUpd?.engines?.find((e) => e.id === id) || null;
 const llama = () => eng('llama_cpp');
@@ -23,10 +34,13 @@ const ver = (v, backend) => (v ? esc(v) + (backend ? ` <span class="t-meta">(${e
 export const llamaUpdate = () => { const e = llama(); return e?.can_update ? e : null; };
 
 /** What the update found out about the files already prepared for a model: do they still work with the new build? */
+function derivedKey(d) {
+  return d.status === 'cannot_run' && d.reason === 'qwen35moe' ? 'engupd.derived.cannot_run_qwen35moe' : `engupd.derived.${d.status}`;
+}
 function derivedLine(d, extra = {}) {
   if (!d) return '';
-  const text = t(`engupd.derived.${d.status}`, { size: size(d.conversion_bytes), minutes: d.conversion_minutes || '', ...extra });
-  return `<span class="t-meta" data-derived="${esc(d.status)}" data-derived-what="${esc(d.what)}">${esc(text)}</span>`;
+  const text = t(derivedKey(d), { size: size(d.conversion_bytes), minutes: d.conversion_minutes || '', ...extra });
+  return `<span class="t-meta" data-derived="${esc(d.status)}" data-derived-what="${esc(d.what)}"${d.reason ? ` data-derived-reason="${esc(d.reason)}"` : ''}>${esc(text)}</span>`;
 }
 function row(e, prefix) {
   const upd = !!e.can_update;
@@ -40,11 +54,30 @@ function row(e, prefix) {
     : partial && e.installed ? ['mist', t('engupd.badge.compatible')]
     : e.installed ? ['sage', t('engupd.badge.latest')] : ['mist', t('engupd.not_installed')];
   const name = ENGINE_NAME[e.id] || e.label;
-  const inst = e.installed ? th('engupd.installed_version', { version: raw(ver(e.installed_version, e.installed_backend)) }) : t('engupd.not_installed');
+  const release = e.installed && e.installed_release_recorded !== false ? e.installed_release || null : null;
+  const distinct = !!release && !!e.installed_version && release !== e.installed_version;
+  const splitVersion = e.id === 'strata' || e.id === 'polystrata';
+  let inst;
+  let releaseAttr = '';
+  let buildAttr = '';
+  if (!e.installed) inst = esc(t('engupd.not_installed'));
+  else if (distinct) {
+    inst = th('engupd.installed_version', { version: release });
+    releaseAttr = ` data-installed-release="${esc(release)}"`;
+  } else if (splitVersion && !release) {
+    // The release tag is not known for this build: show the base engine build honestly instead of inventing a tag.
+    inst = th('engupd.base_build', { version: raw(ver(e.installed_version, e.installed_backend)) });
+    buildAttr = ` data-installed-build="${esc(e.installed_version)}"`;
+  } else {
+    inst = th('engupd.installed_version', { version: raw(ver(e.installed_version, e.installed_backend)) });
+    if (release) releaseAttr = ` data-installed-release="${esc(release)}"`;
+  }
   const upstream = e.upstream_version || e.latest_release || e.latest_version;
   const candidate = e.verified_version || (e.can_update ? e.latest_version : null);
   const latest = [[blocked === 'offline' ? 'cached' : 'upstream', blocked === 'manifest_only' ? null : upstream], ['verified', candidate]]
     .filter(([, v]) => v).map(([k, version]) => ' · ' + th('engupd.' + k, { version })).join('');
+  const instLine = `<span class="t-meta"${releaseAttr}${buildAttr}>${inst}${latest}</span>`;
+  const baseLine = distinct ? `<span class="t-meta" data-installed-build="${esc(e.installed_version)}">${th('engupd.base_build', { version: raw(ver(e.installed_version, e.installed_backend)) })}</span>` : '';
   const trust = e.trust && blocked !== 'conflict' && (candidate || e.update_available) ? `<span class="t-meta" data-trust="${esc(e.trust)}">${esc(t(`engupd.trust.${e.trust}`))}</span>` : '';
   const note = blocked ? esc(t(`engupd.blocked.${blocked}`)) : e.problem ? esc(t('engupd.problem')) : partial ? esc(t('engupd.incomplete')) : '';
   const noteHtml = note ? `<span class="t-meta" data-why="${esc(e.blocked || 'problem')}">${note}</span>` : '';
@@ -53,7 +86,7 @@ function row(e, prefix) {
   const btns = buttons(e);
   return `<li data-engine="${esc(e.id)}" data-update-available="${upd}" data-can-update="${!!e.can_update}" data-control-repair="${repair}">
     <span class="thumb th-${ENGINE_BADGE[e.id] || 'mist'}">${ico(ENGINE_ICON[e.id] || 'cpu')}</span>
-    <span class="grow"><span class="t-item">${esc(name)}</span><span class="t-meta">${inst}${latest}</span>${trust}${derived}${gpus}${noteHtml}${btns}${e.can_update && !repair && e.download_bytes ? `<span class="t-meta eng-unpacked-note">${esc(t('engupd.confirm.unpacked_note'))}</span>` : ''}${busyEngine() === e.id ? progress(prefix) : ''}</span>
+    <span class="grow"><span class="t-item">${esc(name)}</span>${instLine}${baseLine}${trust}${derived}${gpus}${noteHtml}${btns}${e.can_update && !repair && e.download_bytes ? `<span class="t-meta eng-unpacked-note">${esc(t('engupd.confirm.unpacked_note'))}</span>` : ''}${busyEngine() === e.id ? progress(prefix) : ''}</span>
     <span class="badge ${badge[0]}">${esc(badge[1])}</span></li>`;
 }
 
@@ -91,7 +124,7 @@ export function smokeHtml(s, prefix = '') {
   const kind = s.kind === 'model' ? th('engupd.smoke.kind.model', { model: s.model || '' }) : t('engupd.smoke.kind.version_and_health');
   return `<div id="${prefix}engupd-smoke" data-passed="${!!s.passed}" data-kind="${esc(s.kind)}"><p class="t-item">${t('engupd.smoke.title')}: ${s.passed ? t('engupd.smoke.passed') : t('engupd.smoke.failed')}</p>
     <p class="t-meta">${kind}${s.version_line ? ` · <span class="mono">${esc(s.version_line)}</span>` : ''}</p>
-    <div class="chips">${steps}</div>${sampleFailed ? `<p class="t-meta">${t('engupd.sample_failed')}</p>` : ''}${s.failure ? `<p class="t-meta">${esc(msgText(s.failure))}</p>` : ''}</div>`;
+    <div class="chips">${steps}</div>${sampleFailed ? `<p class="t-meta">${t('engupd.sample_failed')}</p>` : ''}${s.failure ? `<p class="t-meta">${msgHtml(s.failure)}</p>` : ''}</div>`;
 }
 
 /** Report process continuity independently from restoring the active build. */
@@ -136,10 +169,10 @@ function resultHtml(prefix) {
   else if (r.outcome === 'already_latest') head = t('engupd.result.already_latest', { engine: name, to: r.to || r.active_version || '' });
   else if (r.outcome === 'failed') { head = t('engupd.result.failed', { engine: name, from: r.active_version || r.from || '' }); ok = false; }
   else { head = t('engupd.result.error'); ok = false; }
-  const detail = r.result && !(ok && last.kind !== 'rollback') ? `<p class="t-meta" id="${prefix}engupd-detail">${esc(msgText(r.result))}</p>` : '';
+  const detail = r.result && !(ok && last.kind !== 'rollback') ? `<p class="t-meta" id="${prefix}engupd-detail">${msgHtml(r.result)}</p>` : '';
   const facts = r.downloaded_bytes > 0 ? `<p class="t-meta">${esc(t('engupd.facts', { size: size(r.downloaded_bytes), secs: Math.max(1, Math.round((r.elapsed_ms || 0) / 1000)) }))}</p>` : '';
   // the prepared files against the new build; with a conversion needed, the model keeps the old build until the person converts
-  const derived = r.derived && !last.kind.startsWith('rollback') && ['updated', 'switched'].includes(r.outcome) ? `<p class="t-meta" id="${prefix}engupd-derived" data-derived="${esc(r.derived.status)}">${esc(t(`engupd.derived.${r.derived.status}`, { size: size(r.derived.conversion_bytes), minutes: r.derived.conversion_minutes || '' }))}${['needs_conversion', 'needs_conversion_requant'].includes(r.derived.status) ? ' ' + esc(t('engupd.derived.kept_old', { version: r.from || '' })) : ''}</p>` : '';
+  const derived = r.derived && !last.kind.startsWith('rollback') && ['updated', 'switched'].includes(r.outcome) ? `<p class="t-meta" id="${prefix}engupd-derived" data-derived="${esc(r.derived.status)}"${r.derived.reason ? ` data-derived-reason="${esc(r.derived.reason)}"` : ''}>${esc(sentences(t(derivedKey(r.derived), { size: size(r.derived.conversion_bytes), minutes: r.derived.conversion_minutes || '' }), ['needs_conversion', 'needs_conversion_requant'].includes(r.derived.status) ? t('engupd.derived.kept_old', { version: r.from || '' }) : ''))}</p>` : '';
   const stopped = last.kind === 'rollback' && r.model_stopped ? `<p class="t-meta">${t('engupd.model.stopped')}</p>` : '';
   return `<div class="notice ${ok ? 'ok-note' : 'caution'}" id="${prefix}engupd-result" data-ts="${esc(String(last.ts_ms || ''))}" data-kind="${esc(last.kind || '')}" data-state="${esc(last.state || '')}" data-outcome="${esc(r.outcome || '')}" role="status">${ico(ok ? 'success' : 'warning')}
     <div class="grow"><p class="t-item">${esc(head)}</p>${detail}${smokeHtml(r.smoke, prefix)}${derived}${modelHtml(r.model, r.outcome, prefix)}${stopped}${facts}</div></div>`;
@@ -148,12 +181,20 @@ function resultHtml(prefix) {
 export function engUpdCard(surface = 'settings') {
   const prefix = surface === 'engines' ? 'engines-' : '';
   const c = S.engUpd;
-  const list = c ? ORDER.map((id) => c.engines.find((e) => e.id === id)).filter(Boolean) : [];
+  const list = c ? ORDER.map((id) => c.engines.find((e) => e.id === id)).filter((e) => e && (e.id !== 'basalt_ada' || adaCard())) : [];
   const checked = c ? `<span class="badge mist">${esc(t('engupd.checked_at', { time: fmtDateTime(c.checked_ms) }))}</span>` : '';
+  const rl = c?.rate_limit;
+  const resetMs = rl ? Number(rl.reset_ms ?? Number(rl.reset_at || 0) * 1000) : 0;
+  // A secondary limit keeps its own retry time; do not call it a primary quota reset or imply a healthy primary quota lifts it.
+  const secondary = rl?.kind === 'secondary';
+  const rateLimit = rl && resetMs > Date.now()
+    ? `<div class="notice caution" id="${prefix}engupd-rate-limit" data-reset-at="${esc(String(rl.reset_at ?? ''))}" data-mode="${rl.authenticated ? 'token' : 'anonymous'}" data-kind="${esc(rl.kind || 'unknown')}">${ico('warning')}<div class="grow"><p class="t-item">${esc(t(secondary ? 'engupd.rate_limit.retry_title' : 'engupd.rate_limit.title', { time: fmtDateTime(resetMs) }))}</p><p class="t-meta">${esc(t(secondary ? (rl.authenticated ? 'engupd.rate_limit.secondary_token' : 'engupd.rate_limit.secondary_anonymous') : (rl.authenticated ? 'engupd.rate_limit.token' : 'engupd.rate_limit.anonymous')))}</p><div class="chips"><button class="btn btn-outline sm" type="button" data-action="open-github-token">${ico('external', true)}${t('engupd.rate_limit.action')}</button></div></div></div>`
+    : '';
   return `<section class="card span-all" id="${prefix}sec-engupd" data-update-card="${surface}" aria-labelledby="${prefix}h-engupd">
     <header><h2 class="t-card" id="${prefix}h-engupd">${t('engupd.title')}</h2>${checked}</header>
     <p class="t-meta">${t('engupd.intro')}</p>
     ${L.error ? `<div class="notice caution" id="${prefix}engupd-error" role="alert">${ico('warning')}<p class="t-meta">${esc(L.error)}</p></div>` : ''}
+    ${rateLimit}
     ${c ? `<ul class="items" id="${prefix}engupd-list">${list.map((e) => row(e, prefix)).join('')}</ul>` : `<p class="t-meta" id="${prefix}engupd-none">${t('engupd.not_checked')}</p>`}
     ${list.some((e) => e.id === busyEngine()) ? '' : progress(prefix)}${resultHtml(prefix)}
     <div class="chips"><button class="btn btn-outline sm" data-action="engupd-check" ${L.checking || busy() ? 'aria-disabled="true"' : ''}>${ico('refresh', true)}${L.checking ? t('engupd.checking') : c ? t('engupd.recheck') : t('engupd.check')}</button></div>

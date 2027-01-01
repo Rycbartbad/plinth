@@ -106,9 +106,16 @@ codes! {
     StartPackTooOld = "start_pack_too_old" [] WhatWhy;
     BasaltLayersNotGroups = "basalt_layers_not_groups" ["version", "layers", "group"] WhatWhy;
     BasaltGgufCompat = "basalt_gguf_compat" [] Text;
+    BasaltAdaGgufCompat = "basalt_ada_gguf_compat" [] Text;
     BasaltNativePackSoon = "basalt_native_pack_soon" [] Text;
     BasaltNativePackLink = "basalt_native_pack_link" ["repo", "file", "size", "sha256"] Text;
     BasaltServePythonUnready = "basalt_serve_python_unready" ["version", "detail", "mode"] WhatWhy;
+    // A Basalt update stopped before switching because the version-specific isolated Python environment is not ready.
+    // This is separate from download and checksum failures: the package was downloaded and verified; only its
+    // environment still needs `uv sync --locked` in the folder Plinth prepared outside the build and manifest.
+    BasaltUpdateEnvNotReady = "basalt_update_env_not_ready" ["version", "folder", "kind", "detail"] Text;
+    // The isolated environment folder itself could not be prepared (a file/link blocks it, or writing failed).
+    BasaltUpdateEnvFolderUnavailable = "basalt_update_env_folder_unavailable" ["version", "path", "detail"] Text;
     BasaltPackUnverified = "basalt_pack_unverified" ["file", "size", "sha256"] Text;
     // An official Basalt release folder Plinth has never installed on this machine, checked against the official package
     // through the update chain's own sources and checksums (no engine package is downloaded and nothing is imported
@@ -370,7 +377,9 @@ codes! {
     EngineNoteStrata = "engine_note_strata" [] Text;
     EngineNotePolystrata = "engine_note_polystrata" [] Text;
     EngineNoteBasalt = "engine_note_basalt" [] Text;
+    EngineNoteBasaltAda = "engine_note_basalt_ada" [] Text;
     EngineNoteNinfer = "engine_note_ninfer" [] Text;
+    EngineNoteKvmem = "engine_note_kvmem" [] Text;
     EngineScanNotAFolder = "engine_scan_not_a_folder" ["path"] Text;
     EngineFoundNone = "engine_found_none" ["engine", "path"] Text;
     // A llama.cpp build the person already has that the catalog would not pick for this card (the CUDA 12.4 build on a
@@ -389,6 +398,7 @@ codes! {
     // One code per (engine, card class): the row has to say why it is there *on this PC*, not in general.
     EngineChoiceBasalt = "engine_choice_basalt" [] Text;
     EngineChoiceBasaltConverted = "engine_choice_basalt_converted" [] Text;
+    EngineChoiceBasaltAda = "engine_choice_basalt_ada" [] Text;
     EngineChoicePolystrata = "engine_choice_polystrata" [] Text;
     EngineChoicePolystrataAmd = "engine_choice_polystrata_amd" [] Text;
     EngineChoiceStrata = "engine_choice_strata" [] Text;
@@ -414,6 +424,8 @@ codes! {
     QengNotInstalled = "qeng_not_installed" ["engine"] WhatWhy;
     // NInfer is never downloaded: a start without an imported NInfer build points at the Engines page.
     QengNinferMissing = "qeng_ninfer_missing" ["engine"] WhatWhy;
+    // KVMem is never downloaded: a start without an imported build points at the Engines page.
+    QengKvmemMissing = "qeng_kvmem_missing" ["engine"] WhatWhy;
     // A staging folder could not be moved to its final name while installing an engine. `path` is the destination,
     // `operation` names the step, `os_error` is the OS error number of the last attempt (empty when there is none) and
     // `detail` keeps the OS error and any explanation of what held the folder. It is not `permission_denied`: another
@@ -529,18 +541,100 @@ codes! {
     GatewayUnreachable = "gateway_unreachable" ["detail"] Text;
     GatewayReadFailed = "gateway_read_failed" ["detail"] Text;
 
+    // Local speech recognition (chat dictation and Live captions): model download/load or a failed pass.
+    AsrFailed = "asr_failed" ["detail"] WhatWhy;
+    AsrDownloadFailed = "asr_download_failed" ["detail"] WhatWhy;
+    AsrDownloadStalled = "asr_download_stalled" ["seconds"] WhatWhy;
     ChatNoModel = "chat_no_model" [] WhatWhy;
     ChatGatewayDown = "chat_gateway_down" [] WhatWhy;
     ChatNotReady = "chat_not_ready" [] WhatWhy;
     ChatFailed = "chat_failed" ["status"] WhatWhy;
+    ChatEngineRefused = "chat_engine_refused" ["status", "said"] WhatWhy;
     ChatInterrupted = "chat_interrupted" [] WhatWhy;
     ChatNoLocalToken = "chat_no_local_token" [] WhatWhy;
     // Attachments in the in-app chat (0.1.7): the composer refuses these before a request is sent, and the
     // backend refuses them again, because the file bytes reach the request builder from the page.
-    ChatAttachmentCount = "chat_attachment_count" ["limit"] WhatWhy;
     ChatAttachmentType = "chat_attachment_type" ["name"] WhatWhy;
     ChatAttachmentSize = "chat_attachment_size" ["name", "size", "limit"] WhatWhy;
+    // Issue #781, the two ways a picture is too large, each with its own way out. `chat_image_too_large` is one file
+    // over the picture limit, and the composer can make a smaller copy of it, so the sentence offers that. `chat_image_history`
+    // is a whole request over the gateway's body limit while every picture in it is within its own limit: the pictures the
+    // conversation keeps are sent again with every turn, so the sentence names them and says what to do about the conversation.
+    ChatImageTooLarge = "chat_image_too_large" ["name", "size", "limit"] WhatWhy;
+    ChatImageHistory = "chat_image_history" ["size", "limit", "pictures", "bytes"] WhatWhy;
+    // A Word, Excel or PowerPoint file of which Plinth takes the text itself.
+    ChatDocumentPassword = "chat_document_password" ["name"] WhatWhy;
+    ChatDocumentUnreadable = "chat_document_unreadable" ["name"] WhatWhy;
     ChatVisionRequired = "chat_vision_required" ["model"] WhatWhy;
+    // The saved conversations and the turns that are sent from them. "Nothing was sent" is only in a sentence for what is refused
+    // before the request leaves.
+    ChatStoreInUse = "chat_store_in_use" [] WhatWhy;
+    ChatStoreBusy = "chat_store_busy" ["code"] WhatWhy;
+    ChatStoreDiskFull = "chat_store_disk_full" [] WhatWhy;
+    ChatStoreAccess = "chat_store_access" ["code"] WhatWhy;
+    ChatStoreDamaged = "chat_store_damaged" ["code"] WhatWhy;
+    ChatStoreNotSetAside = "chat_store_not_set_aside" ["code"] WhatWhy;
+    ChatStoreNewer = "chat_store_newer" [] WhatWhy;
+    ChatStoreFailed = "chat_store_failed" ["detail"] WhatWhy;
+    ChatNotFound = "chat_not_found" [] WhatWhy;
+    ChatChanged = "chat_changed" ["current"] WhatWhy;
+    ChatBusy = "chat_busy" [] WhatWhy;
+    ChatNothingToContinue = "chat_nothing_to_continue" [] WhatWhy;
+    ChatCompacting = "chat_compacting" [] WhatWhy;
+    ChatCompactUnready = "chat_compact_unready" [] WhatWhy;
+    ChatCompactFiles = "chat_compact_files" [] WhatWhy;
+    ChatCompactSpace = "chat_compact_space" [] WhatWhy;
+    ChatDigestSpace = "chat_digest_space" [] WhatWhy;
+    ChatCompactContext = "chat_compact_context" [] WhatWhy;
+    ChatCompactThinking = "chat_compact_thinking" [] WhatWhy;
+    ChatCompactEmpty = "chat_compact_empty" [] WhatWhy;
+    ChatCompactCut = "chat_compact_cut" [] WhatWhy;
+    ChatCompactLong = "chat_compact_long" [] WhatWhy;
+    ChatCompactChanged = "chat_compact_changed" [] WhatWhy;
+    ChatNoTarget = "chat_no_target" [] WhatWhy;
+    ChatImportNotPlinth = "chat_import_not_plinth" ["detail"] WhatWhy;
+    ChatImportVersion = "chat_import_version" ["detail"] WhatWhy;
+    ChatImportDamaged = "chat_import_damaged" ["detail"] WhatWhy;
+    ChatNotAccepted = "chat_not_accepted" ["detail"] WhatWhy;
+    ChatTooLarge = "chat_too_large" ["size", "limit"] WhatWhy;
+    ChatClosing = "chat_closing" [] WhatWhy;
+    ChatModelChanged = "chat_model_changed" ["model"] WhatWhy;
+    ChatServiceUnsupported = "chat_service_unsupported" [] WhatWhy;
+    ChatServiceMissing = "chat_service_missing" [] WhatWhy;
+    ChatServiceChanged = "chat_service_changed" [] WhatWhy;
+    ChatServiceUnreadable = "chat_service_unreadable" [] WhatWhy;
+    ChatServiceProxyBad = "chat_service_proxy_bad" ["detail"] WhatWhy;
+    ChatServiceUnreachable = "chat_service_unreachable" ["host", "detail"] WhatWhy;
+    ChatServiceTimeout = "chat_service_timeout" ["host", "seconds"] WhatWhy;
+    ChatServiceCertName = "chat_service_cert_name" ["host"] WhatWhy;
+    ChatServiceSilent = "chat_service_silent" ["host", "minutes"] WhatWhy;
+    ChatServiceCut = "chat_service_cut" ["host"] WhatWhy;
+    ChatServiceRedirect = "chat_service_redirect" ["host"] WhatWhy;
+    ChatServiceAnswer = "chat_service_answer" ["host"] WhatWhy;
+    ChatServiceKey = "chat_service_key" ["host", "said"] WhatWhy;
+    ChatServicePayment = "chat_service_payment" ["host", "said"] WhatWhy;
+    ChatServiceNotFound = "chat_service_not_found" ["host", "said"] WhatWhy;
+    ChatServiceLimit = "chat_service_limit" ["host", "said"] WhatWhy;
+    ChatServiceContext = "chat_service_context" ["host", "said"] WhatWhy;
+    ChatServiceRefused = "chat_service_refused" ["host", "status", "said"] WhatWhy;
+    ChatToolGone = "chat_tool_gone" [] WhatWhy;
+    ChatToolsRefused = "chat_tools_refused" ["said"] WhatWhy;
+    ChatToolsSpace = "chat_tools_space" ["used", "max"] WhatWhy;
+    ChatToolsRepeat = "chat_tools_repeat" [] WhatWhy;
+    ChatMcpFailed = "chat_mcp_failed" ["server", "detail"] WhatWhy;
+    ChatSearchKey = "chat_search_key" [] WhatWhy;
+    ChatPromptTooLong = "chat_prompt_too_long" ["max"] WhatWhy;
+    ChatPromptInvalid = "chat_prompt_invalid" [] WhatWhy;
+    ChatPromptBuiltin = "chat_prompt_builtin" [] WhatWhy;
+    // Pi Agent mode (pure chat first): the host only starts Pi when the executable was given to it, and it never
+    // silently falls back to ordinary chat or another model when Pi cannot run.
+    PiUnavailable = "pi_unavailable" [] WhatWhy;
+    PiFailed = "pi_failed" [] WhatWhy;
+    PiTargetUnsupported = "pi_target_unsupported" [] WhatWhy;
+    PiSessionFailed = "pi_session_failed" [] WhatWhy;
+    PiTemporaryUnsupported = "pi_temporary_unsupported" [] WhatWhy;
+    PiContextTooSmall = "pi_context_too_small" ["context", "needed"] WhatWhy;
+    PiWorkspaceUnsupported = "pi_workspace_unsupported" ["path"] WhatWhy;
 
     MonitorBadRange = "monitor_bad_range" [] Text;
     MonitorNoRecords = "monitor_no_records" [] Text;
@@ -653,6 +747,9 @@ codes! {
     SettingsBadGithubUrl = "settings_bad_github_url" [] Text;
     SettingsBadRepo = "settings_bad_repo" [] Text;
     SettingsBadLanguage = "settings_bad_language" [] Text;
+    GithubTokenInvalid = "github_token_invalid" [] Text;
+    GithubTokenSaveUnsupported = "github_token_save_unsupported" [] Text;
+    GithubTokenStorageFailed = "github_token_storage_failed" ["detail"] Text;
 
     // ---- plinth-desktop: model cards, verdicts, the catalog
     VerdictEngineVerified = "verdict_engine_verified" ["tag"] Text;

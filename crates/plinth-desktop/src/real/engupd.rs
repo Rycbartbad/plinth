@@ -94,6 +94,7 @@ fn trust_str(t: ChecksumTrust) -> &'static str {
     match t {
         ChecksumTrust::Pinned => "pinned",
         ChecksumTrust::SignedManifest => "signed_manifest",
+        ChecksumTrust::PublisherFeed => "publisher_feed",
         ChecksumTrust::GithubOfficial => "github_official",
         ChecksumTrust::MirrorOnly => "mirror_only",
         ChecksumTrust::Missing => "missing",
@@ -138,6 +139,7 @@ pub(crate) fn engine_json(u: &Updater, i: &EngineUpdateInfo) -> Value {
         "installed_version": i.installed_version,
         "installed_backend": i.installed_backend.map(|b| b.as_str()),
         "installed_release": i.installed_release,
+        "installed_release_recorded": i.installed_release_recorded,
         "latest_version": i.latest_version,
         "upstream_version": i.upstream_version,
         "verified_version": if trusted && i.problem.is_none() && i.blocked.as_deref() != Some("conflict") { i.latest_version.as_ref() } else { None },
@@ -159,6 +161,7 @@ pub(crate) fn engine_json(u: &Updater, i: &EngineUpdateInfo) -> Value {
             "what": d.what,
             "conversion_bytes": d.conversion_bytes,
             "conversion_minutes": d.conversion_minutes,
+            "reason": d.reason,
         })),
         "other_gpus": i.other_gpus.is_some(),
         "fixed_upstream": i.known_issues.iter().filter(|k| k.state == IssueState::FixedUpstream).count(),
@@ -184,17 +187,26 @@ pub async fn engine_updates_check(app: A<'_>, req: CheckReq) -> R<Value> {
 /// page both show it. `refresh` asks GitHub even when the saved answer is younger than a day.
 pub(crate) async fn check_all(app: &Arc<App>, refresh: bool) -> Result<Value, String> {
     let root = app.library_root().await;
+    let facts = super::hw::engine_facts(app.hardware().await.as_ref());
     let a2 = app.clone();
     tokio::task::spawn_blocking(move || -> Result<Value, UiErr> {
         let u = make_updater(&a2, &root)?;
-        let list = u.check_all(refresh);
+        let list = u.check_all_for_hardware(&facts, refresh);
         let engines: Vec<Value> = list.iter().map(|i| engine_json(&u, i)).collect();
         // Where a checksum can come from when api.github.com does not answer: the signed engine list. Its state is part of
         // the answer, so "could not check" is never a silent mystery (see docs/engine-manifest.md).
         let signed = u.signed_manifest();
+        // The official API limit remembered by this check, with its reset time, so the card can offer the token field.
+        let rate_limit = u.rate_limit_notice().map(|n| json!({
+            "reset_at": n.reset_at,
+            "reset_ms": n.reset_at.saturating_mul(1000),
+            "authenticated": n.authenticated,
+            "kind": n.kind,
+        }));
         Ok(json!({
             "checked_ms": now_ms(),
             "engines": engines,
+            "rate_limit": rate_limit,
             "signed_manifest": {
                 "via": signed.via,
                 "sequence": signed.doc.as_ref().map(|d| d.sequence),
@@ -400,7 +412,7 @@ fn update_result(r: &UpdateAndRestart) -> Value {
     });
     json!({
         "engine": u.engine.as_str(),
-        "derived": u.derived.as_ref().map(|d| json!({ "status": d.status, "what": d.what, "conversion_bytes": d.conversion_bytes, "conversion_minutes": d.conversion_minutes })),
+        "derived": u.derived.as_ref().map(|d| json!({ "status": d.status, "what": d.what, "conversion_bytes": d.conversion_bytes, "conversion_minutes": d.conversion_minutes, "reason": d.reason })),
         "outcome": match u.outcome { UpdateOutcome::Updated => "updated", UpdateOutcome::SwitchedToExisting => "switched", UpdateOutcome::AlreadyLatest => "already_latest", UpdateOutcome::Failed => "failed" },
         "from": u.from,
         "to": u.to,
@@ -633,7 +645,7 @@ async fn run_update(app: &Arc<App>, handle: &AppHandle, task: &str, engine: Engi
         return Err(UiErr::new(Coded::new(Code::UpdateUnverified).with("build", info.latest_version.clone().unwrap_or_default()).with("via", via).with("has_token", false), &[]));
     }
     let host = engine::ensure_host(app, handle, &root).await?;
-    let workbench = if model_up && matches!(engine, EngineId::LlamaCpp | EngineId::Polystrata | EngineId::Basalt) {
+    let workbench = if model_up && matches!(engine, EngineId::LlamaCpp | EngineId::Polystrata | EngineId::Basalt | EngineId::BasaltAda) {
         engine::workbench::Restart::capture(app, &host).await?
     } else { None };
     let adopted_restart = if model_up && workbench.is_none() { adopted_restart_match(app, &host) } else { None };
@@ -1007,6 +1019,7 @@ mod tests {
             installed_version: Some(installed.into()),
             installed_backend: Some(plinth_engines::Backend::HipRdna4),
             installed_release: None,
+            installed_release_recorded: true,
             latest_version: Some(latest.into()),
             upstream_version: Some(latest.into()),
             blocked: None,

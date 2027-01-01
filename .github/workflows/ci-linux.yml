@@ -18,6 +18,12 @@
 #     temp library, the card passed in as `HardwareFacts`, no model bytes, no port and no engine
 #     binary. `--lib` above does not select it; the rest of `tests/` still starts engines,
 #     downloads models or binds ports and is run by hand (see CONTRIBUTING.md).
+#   - No Basalt update integration step here: `engine_update`'s fixture looks for the compiled
+#     `fake_engine.exe` example (Linux Cargo builds `fake_engine` without the suffix), packages
+#     Windows zip layouts with `bin/basalt.exe`, and `engine_asset_matches` refuses those archive
+#     names on Linux; `basalt_v080_update` is also `#![cfg(windows)]`. Point-running them here
+#     would fail on the fixture or run zero tests, so they stay in `ci.yml` (Windows) and only
+#     `--lib` runs on Linux.
 #   - No `cargo fmt --check`, no clippy: the tree is not clean today, and a formatting/clippy
 #     gate belongs in its own pull request (see ci.yml).
 #   - The desktop UI's node tests, which ci.yml runs on Windows. Everything in that suite is
@@ -67,10 +73,26 @@ jobs:
       - name: Build fake engine helper for adopted standard-benchmark unit tests (Linux)
         run: cargo build -p plinth-engines --bin plinth_fake_engine
 
+      # The Strata Control version regression test runs the fake engine example beside its synthetic packages.
+      - name: Build fake Strata engine example for issue #742 regression test (Linux)
+        run: cargo build -p plinth-engines --example fake_engine
+
       - name: Unit tests of plinth-core, plinth-runtime, plinth-engines, plinth-cli and plinth-hub
         env:
           PLINTH_TEST_PYTHON: ${{ steps.python.outputs.python-path }}
         run: cargo test -p plinth-core -p plinth-runtime -p plinth-engines -p plinth-cli -p plinth-hub --lib
+
+      # Local speech recognition: the shared module's pinned-pack/hotword tests and the vendored TinyASR unit tests.
+      # No model files, network, audio device or Tauri build.
+      - name: Speech recognition module tests (plinth-asr, tinyasr, Linux)
+        run: cargo test -p plinth-asr -p tinyasr --lib
+
+      # The saved conversations: temporary folders only, no desktop build, no network. `grep` fails the step when no test ran.
+      - name: Saved conversations tests (plinth-chatstore, Linux)
+        shell: bash
+        run: |
+          cargo test -p plinth-chatstore --lib 2>&1 | tee "$RUNNER_TEMP/chatstore.log"
+          grep -E 'test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/chatstore.log"
 
       - name: Engine preview CLI tests (no engine, model, network or real user folders, Linux)
         run: |
@@ -87,6 +109,11 @@ jobs:
       # above skips it because it lives in `tests/`, not because it needs a runner feature.
       - name: Engine order integration test (in-process, no engine or model, Linux)
         run: cargo test -p plinth-engines --test engine_order
+
+      # Issue #742 regression: legacy BUNDLE.json and 0.1.95+ VERSION-only Strata Control bundles, using synthetic
+      # packages, a loopback fake GitHub and the fake engine; no real download, model, GPU or user folder.
+      - name: Strata Control version regression test (synthetic packages, no GPU or model, Linux)
+        run: cargo test -p plinth-engines --test issue_742_control_version
 
       # The contract suite's fake helper: a real loopback process with fixed bytes, no GPU, no model,
       # no engine build. `--lib` above does not select it because it lives in `tests/`.

@@ -17,6 +17,7 @@ use plinth_engines::basalt::{native_pack, BasaltAdapter};
 use plinth_engines::llama_cpp::LlamaCppAdapter;
 use plinth_engines::modelmeta;
 use plinth_engines::ninfer::NinferAdapter;
+use plinth_engines::kvmem::KvmemAdapter;
 use plinth_engines::polystrata::PolyStrataAdapter;
 use plinth_engines::strata::StrataAdapter;
 use plinth_engines::supervisor::StartOptions;
@@ -35,6 +36,10 @@ type Res<T> = Result<T, Box<dyn std::error::Error>>;
 fn engine_mirrors() -> plinth_engines::mirrors::EngineMirrors {
     let settings = plinth_runtime::settings::SettingsStore::default_location().and_then(|s| s.load()).unwrap_or_default();
     plinth_engines::mirrors::EngineMirrors::of_settings(&settings)
+}
+
+fn engine_proxy() -> Option<String> {
+    plinth_runtime::settings::SettingsStore::default_location().and_then(|s| s.load()).ok().and_then(|s| s.proxy)
 }
 
 #[derive(Args, Clone)]
@@ -68,6 +73,7 @@ pub(crate) enum Adapter {
     Poly(Arc<PolyStrataAdapter>),
     Basalt(Arc<BasaltAdapter>),
     Ninfer(Arc<NinferAdapter>),
+    Kvmem(Arc<KvmemAdapter>),
 }
 
 impl Adapter {
@@ -78,6 +84,7 @@ impl Adapter {
             Adapter::Poly(a) => a.clone(),
             Adapter::Basalt(a) => a.clone(),
             Adapter::Ninfer(a) => a.clone(),
+            Adapter::Kvmem(a) => a.clone(),
         }
     }
 
@@ -88,6 +95,7 @@ impl Adapter {
             Adapter::Poly(a) => a.library().clone(),
             Adapter::Basalt(a) => a.library().clone(),
             Adapter::Ninfer(a) => a.library().clone(),
+            Adapter::Kvmem(a) => a.library().clone(),
         }
     }
 }
@@ -95,6 +103,12 @@ impl Adapter {
 impl LibraryArgs {
     pub(crate) fn library(&self) -> Res<Library> {
         Ok(Library::new(crate::defaults::library(&self.library)?))
+    }
+
+    /// A shared cross-process library use gate, refused while the desktop app is moving the library.
+    pub(crate) fn shared_gate(&self) -> Res<plinth_runtime::library::gate::LibraryGate> {
+        let root = crate::defaults::library(&self.library)?;
+        Ok(plinth_runtime::library::gate::LibraryGate::shared(&root)?)
     }
 
     fn scan_dirs(&self) -> Vec<PathBuf> {
@@ -156,8 +170,13 @@ impl LibraryArgs {
                 }
                 Adapter::Poly(Arc::new(a))
             }
-            EngineId::Basalt => {
-                let mut a = BasaltAdapter::new(lib).with_mirrors(engine_mirrors());
+            EngineId::Basalt | EngineId::BasaltAda => {
+                let proxy = engine_proxy();
+                let mut a = if id == EngineId::BasaltAda {
+                    BasaltAdapter::new_ada(lib).with_proxy(proxy.as_deref())
+                } else {
+                    BasaltAdapter::new(lib)
+                }.with_mirrors(engine_mirrors());
                 for d in self.scan_dirs() {
                     a = a.with_scan_dir(d, origin);
                 }
@@ -175,6 +194,13 @@ impl LibraryArgs {
                     a = a.with_scan_dir(d, origin);
                 }
                 Adapter::Ninfer(Arc::new(a))
+            }
+            EngineId::Kvmem => {
+                let mut a = KvmemAdapter::new(lib);
+                for d in self.scan_dirs() {
+                    a = a.with_scan_dir(d, origin);
+                }
+                Adapter::Kvmem(Arc::new(a))
             }
         })
     }
@@ -623,7 +649,7 @@ fn scan_list(mut lib: LibraryArgs) -> Res<u8> {
     let library = lib.library().ok();
     let mut builds = Vec::new();
     let mut rejected = Vec::new();
-    let engines: &[EngineId] = if library.is_some() { &[EngineId::LlamaCpp, EngineId::Ninfer, EngineId::Strata, EngineId::Polystrata, EngineId::Basalt] } else { &[] };
+    let engines: &[EngineId] = if library.is_some() { &[EngineId::LlamaCpp, EngineId::Ninfer, EngineId::Strata, EngineId::Polystrata, EngineId::Basalt, EngineId::BasaltAda, EngineId::Kvmem] } else { &[] };
     for &id in engines {
         let a = lib.adapter_for(id)?;
         // one read-only pass: the builds, and the folders that hold something engine-shaped but are not (yet) usable,
@@ -809,6 +835,7 @@ pub fn engine(cmd: EngineCommand) -> Res<u8> {
             crate::engine_preview::run(&word)
         }
         EngineCommand::Import { lib, engine, dir, verify_official, release, package, yes } => {
+            let _use_gate = lib.shared_gate()?;
             if let Some(folder) = verify_official {
                 return import_official(&lib, &engine, &folder, release.as_deref(), package.as_deref(), yes);
             }
@@ -882,6 +909,7 @@ pub fn engine(cmd: EngineCommand) -> Res<u8> {
             Ok(if had_failure { exit::ERROR } else { exit::OK })
         }
         EngineCommand::Adopt { lib, kind, ready_json, skip_output_hash } => {
+            let _use_gate = lib.shared_gate()?;
             let verify_output_hash = !skip_output_hash;
             let (id, label) = match kind.as_str() {
                 "strata-gguf" => (EngineId::Strata, "Strata GGUF-derived files"),
@@ -895,7 +923,7 @@ pub fn engine(cmd: EngineCommand) -> Res<u8> {
 Adapter::Strata(a) => a.adopt_gguf(&ready_json, verify_output_hash, &progress()),
                 Adapter::Poly(a) => a.adopt_tokenizer(&ready_json, verify_output_hash, &progress()),
                 Adapter::Basalt(a) => a.adopt_pack(&ready_json, verify_output_hash, &progress()),
-                Adapter::Llama(_) | Adapter::Ninfer(_) => unreachable!(),
+                Adapter::Llama(_) | Adapter::Ninfer(_) | Adapter::Kvmem(_) => unreachable!(),
             };
             match r {
                 Ok(rep) => {
@@ -942,6 +970,7 @@ Adapter::Strata(a) => a.adopt_gguf(&ready_json, verify_output_hash, &progress())
         }
         EngineCommand::Install { lib, engine, backend, dry_run, only } => {
             let id: EngineId = parse_word(&engine)?;
+            let _use_gate = lib.shared_gate()?;
             if id != EngineId::LlamaCpp {
                 return install_qwen4(lib, id, dry_run, only);
             }
@@ -1003,7 +1032,10 @@ Adapter::Strata(a) => a.adopt_gguf(&ready_json, verify_output_hash, &progress())
         EngineCommand::Update(a) => crate::engine_update::update(a),
         EngineCommand::Rollback(a) => crate::engine_update::rollback(a),
         EngineCommand::Prepare { lib, gguf, engine, plan_only, cancel_after, build, max_write_bytes, ple_gguf } => prepare_cmd(lib, gguf, engine, plan_only, cancel_after, build, max_write_bytes, ple_gguf),
-        EngineCommand::GetPack { lib, engine, dry_run, patch, base } => get_pack_cmd(lib, engine, dry_run, patch, base),
+        EngineCommand::GetPack { lib, engine, dry_run, patch, base } => {
+            let _use_gate = lib.shared_gate()?;
+            get_pack_cmd(lib, engine, dry_run, patch, base)
+        }
     }
 }
 
@@ -1018,6 +1050,11 @@ fn mb(n: u64) -> String {
 /// `plinth engine install --engine strata|polystrata|basalt`
 fn install_qwen4(lib: LibraryArgs, id: EngineId, dry_run: bool, only: Option<String>) -> Res<u8> {
     use plinth_engines::install::{self, Component};
+    let root = crate::defaults::library(&lib.library)?;
+    let _use_gate = plinth_runtime::library::gate::LibraryGate::shared(&root)?;
+    if id == EngineId::Kvmem {
+        return Err(out::usage("KVMem v0.20.poly2 is not downloaded by Plinth. Unpack the reviewed kvmem/kvmem Windows x64 package and run `plinth engine import --engine kvmem --scan <folder>`."));
+    }
     let library = lib.library()?;
     let mirrors = engine_mirrors();
     let hw = HardwareFacts::probe_basic();
@@ -1225,6 +1262,8 @@ fn native_strata_prepare_note(json_output: bool, error: &plinth_engines::Error) 
 
 /// `plinth engine prepare <gguf> --engine ...`
 fn prepare_cmd(lib: LibraryArgs, gguf: PathBuf, engine: String, plan_only: bool, cancel_after: Option<u64>, build: Option<String>, max_write_bytes: Option<u64>, ple_gguf: Option<PathBuf>) -> Res<u8> {
+    let root = crate::defaults::library(&lib.library)?;
+    let _use_gate = plinth_runtime::library::gate::LibraryGate::shared(&root)?;
     let id: EngineId = parse_word(&engine)?;
     if id == EngineId::LlamaCpp {
         return Err(out::usage("llama.cpp reads the GGUF file as it is; there is nothing to prepare"));
@@ -1246,8 +1285,8 @@ fn prepare_cmd(lib: LibraryArgs, gguf: PathBuf, engine: String, plan_only: bool,
             }
         }
     } else if gguf.extension().is_some_and(|e| e.eq_ignore_ascii_case("basalt")) {
-        if id != EngineId::Basalt {
-            return Err(out::usage(format!("{} reads GGUF files; {} is a Basalt pack. Use --engine basalt for it.", id.label(), gguf.display())));
+        if !id.is_basalt_family() {
+            return Err(out::usage(format!("{} reads GGUF files; {} is a Basalt pack. Use --engine basalt (or basalt_ada on RTX 40) for it.", id.label(), gguf.display())));
         }
         plinth_engines::basalt::native_pack::model_files(&gguf)?
     } else if gguf.extension().is_some_and(|e| e.eq_ignore_ascii_case("ninfer")) {
@@ -1265,6 +1304,8 @@ fn prepare_cmd(lib: LibraryArgs, gguf: PathBuf, engine: String, plan_only: bool,
     if a.installed().is_empty() {
         let hint = if id == EngineId::Ninfer {
             format!("no {} build in the library. Run `plinth engine import --engine {} --scan <folder>` first; NInfer is not downloaded.", id.label(), id.as_str())
+        } else if id == EngineId::Kvmem {
+            format!("no {} build in the library. Run `plinth engine import --engine {} --scan <folder>` first; KVMem is not downloaded.", id.label(), id.as_str())
         } else {
             format!(
                 "no {} build in the library. Run `plinth engine install --engine {}` (or `plinth engine import --engine {} --scan <folder>`) first.",
@@ -1287,7 +1328,9 @@ fn prepare_cmd(lib: LibraryArgs, gguf: PathBuf, engine: String, plan_only: bool,
     };
     // A GGUF on Basalt is converted first and runs slower than a native pack: said here, in the plan card of the UI too, as a
     // coded warning (also when the converted pack is already there and reused). It never blocks anything.
-    let notices: Vec<Coded> = if id == EngineId::Basalt { plinth_engines::basalt::notice::gguf_notices(&model) } else { Vec::new() };
+    let notices: Vec<Coded> = if id == EngineId::BasaltAda {
+        plinth_engines::basalt::ada::gguf_notices(&model)
+    } else if id == EngineId::Basalt { plinth_engines::basalt::notice::gguf_notices(&model) } else { Vec::new() };
     for n in &notices {
         out::note(format!("warning: {n}"));
     }
@@ -1321,7 +1364,7 @@ fn prepare_cmd(lib: LibraryArgs, gguf: PathBuf, engine: String, plan_only: bool,
     let guards_ok = guards.as_ref().is_none_or(|g| g["ok"].as_bool().unwrap_or(true));
     // The native Basalt pack is a model of its own, offered next to this GGUF plan, never used in its place. Its digests are on record
     // after resolve_inputs; a --plan-only preview may not have read them, so the offer says it is not proven, not that it is the same.
-    let native_offer = if id == EngineId::Basalt && model.shards.first().and_then(|p| p.extension()).is_some_and(|e| e.eq_ignore_ascii_case("gguf")) {
+    let native_offer = if id.is_basalt_family() && model.shards.first().and_then(|p| p.extension()).is_some_and(|e| e.eq_ignore_ascii_case("gguf")) {
         let same = plinth_engines::basalt::native_pack::selected_is_sc117(&lib.library()?, &model);
         Some(json!({
             "model_name": plinth_engines::basalt::native_pack::MODEL_NAME,
@@ -1666,7 +1709,7 @@ fn derived_line(ad: &Adapter) -> Option<String> {
             Ok((dir, st)) => format!(".basalt pack: {} ({})", txt(&st), dir.display()),
             Err(e) => format!(".basalt pack: cannot be checked ({e})"),
         }),
-        Adapter::Llama(_) | Adapter::Ninfer(_) => None,
+        Adapter::Llama(_) | Adapter::Ninfer(_) | Adapter::Kvmem(_) => None,
     }
 }
 
@@ -1678,6 +1721,10 @@ fn list(mut lib: LibraryArgs) -> Res<u8> {
     let library = lib.library()?;
     let mut engines = Vec::new();
     for id in EngineId::ALL {
+        // Basalt-Ada (community RTX 40 fork) is offered only on Ada cards.
+        if id == EngineId::BasaltAda && !plinth_engines::recommend::is_ada(&hw) {
+            continue;
+        }
         let ad = lib.adapter_for(id)?;
         let a = ad.dynamic();
         // A listing runs nothing: a build is shown by the path it is in and what the receipt or the folder name says about its version. Only a
@@ -1796,9 +1843,9 @@ fn prepare_run(args: &RunArgs) -> Res<Prepared> {
     let hw_preview = if args.print_only { Some(HardwareFacts::probe_without_processes()) } else { None };
     let hw = hw_preview.as_ref().map_or_else(HardwareFacts::probe_basic, |p| p.facts.clone());
     let is_basalt_pack = args.gguf.extension().is_some_and(|e| e.eq_ignore_ascii_case("basalt"));
-    if is_basalt_pack && explicit.is_some_and(|id| id != EngineId::Basalt) {
+    if is_basalt_pack && explicit.is_some_and(|id| !id.is_basalt_family()) {
         let id = explicit.expect("checked above");
-        return Err(out::usage(format!("{} reads GGUF files; {} is a Basalt pack. Use --engine basalt for it.", id.label(), args.gguf.display())).into());
+        return Err(out::usage(format!("{} reads GGUF files; {} is a Basalt pack. Use --engine basalt (or basalt_ada on RTX 40) for it.", id.label(), args.gguf.display())).into());
     }
     // Two openings: the model's identities are read first and the headers the choice uses after them, so a file replaced in between
     // is refused by the Host instead of being started on the facts of the file it replaced. The launch's other files (the projector,
@@ -1821,7 +1868,13 @@ fn prepare_run(args: &RunArgs) -> Res<Prepared> {
     let (order, support, strata_cause) = engine_order(&args.lib, &model, &hw, human_dry_run)?;
     let engine = match explicit {
         Some(id) => id,
-        None if is_basalt_pack => EngineId::Basalt,
+        None if is_basalt_pack => {
+            if recommend::is_ada(&hw) {
+                EngineId::BasaltAda
+            } else {
+                EngineId::Basalt
+            }
+        }
         None => match order.first() {
             Some(first) => first.engine,
             None => {
@@ -1874,8 +1927,10 @@ fn prepare_run(args: &RunArgs) -> Res<Prepared> {
     // A GGUF on Basalt is converted first and runs slower than a native pack. The user sees it before anything starts, also when the
     // converted pack is already there and reused; it blocks nothing. A Basalt pack Plinth did not publish gets the unverified notice
     // instead: the pack is run as it is, and Basalt decides at load.
-    let mut notices: Vec<Coded> = if engine == EngineId::Basalt { plinth_engines::basalt::notice::gguf_notices(&model) } else { Vec::new() };
-    if engine == EngineId::Basalt && plinth_engines::basalt::native_pack::is_basalt_pack(&model) {
+    let mut notices: Vec<Coded> = if engine == EngineId::BasaltAda {
+        plinth_engines::basalt::ada::gguf_notices(&model)
+    } else if engine == EngineId::Basalt { plinth_engines::basalt::notice::gguf_notices(&model) } else { Vec::new() };
+    if engine.is_basalt_family() && plinth_engines::basalt::native_pack::is_basalt_pack(&model) {
         let lib = args.lib.library()?;
         if !plinth_engines::basalt::native_pack::is_verified(&lib, &model) {
             let pack = model.first();
@@ -1938,6 +1993,7 @@ fn prepare_run(args: &RunArgs) -> Res<Prepared> {
                 adapter.import(&f, &progress())?;
             }
             None if engine == EngineId::Ninfer => return Err(format!("no {} build available: run `plinth engine import --engine ninfer --scan <folder>` first; NInfer is not downloaded", engine.label()).into()),
+            None if engine == EngineId::Kvmem => return Err(format!("no {} build available: run `plinth engine import --engine kvmem --scan <folder>` first; KVMem is not downloaded", engine.label()).into()),
             None => return Err(format!("no {0} build available: run `plinth engine install --engine {1}` or `plinth engine import --engine {1} --scan <folder>` first", engine.label(), engine.as_str()).into()),
         }
     }
@@ -2097,6 +2153,8 @@ fn model_json(m: &ModelFiles, path: &std::path::Path, id: &Option<String>) -> Va
 }
 
 pub fn run_model(args: RunArgs) -> Res<u8> {
+    let root = crate::defaults::library(&args.lib.library)?;
+    let _use_gate = plinth_runtime::library::gate::LibraryGate::shared(&root)?;
     let p = prepare_run(&args)?;
     if !out::json() {
         println!(
@@ -2560,6 +2618,10 @@ fn extract_text(body: &str, path: &str, stream: bool) -> (String, usize) {
 }
 
 pub fn run_gateway(args: GatewayArgs) -> Res<u8> {
+    let _use_gate = match &args.library {
+        Some(l) => Some(plinth_runtime::library::gate::LibraryGate::shared(l)?),
+        None => None,
+    };
     let listen = crate::defaults::listen(args.listen);
     let security = crate::remote::resolve(&args.remote, listen)?;
     crate::remote::print_exemption_warning(security.remote, security.lan_require_key, security.loopback_exempt);
@@ -2925,7 +2987,8 @@ mod tests {
         assert!(err.contains("Basalt"), "{err}");
         // the pack's identity is not what stops it: this PC's card is outside Basalt's kernels, or no build is installed, and the
         // engine's own reasons say which. An unverified pack is a warning (printed above), never a refusal for its bytes.
-        assert!(err.contains("Blackwell") || err.to_ascii_lowercase().contains("basalt build"), "{err}");
+        // On Ada the default reader is the optional community Basalt-Ada build; other cards use official Basalt.
+        assert!(err.contains("Basalt-Ada") || err.contains("Blackwell") || err.to_ascii_lowercase().contains("basalt build"), "{err}");
         assert!(!err.contains("another .basalt file") && !err.contains("another `.basalt`"), "identity does not refuse a pack: {err}");
         assert!(!err.contains("llama.cpp"), "a .basalt is not planned as a llama.cpp model: {err}");
     }

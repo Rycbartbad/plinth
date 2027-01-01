@@ -163,8 +163,13 @@ fn check_mode(adapter: &dyn EngineAdapter, model: &ModelFiles, opts: &LaunchOpti
     // A `.basalt` pack is Basalt's own file, whatever its name, size or digest: no other engine can be given it, so a fit
     // question that would send it to llama.cpp (the default when nothing was chosen) says which engine reads it instead of
     // reading the pack as a GGUF. Nothing about the pack's identity is decided here.
-    if is_basalt_pack(model) && engine != EngineId::Basalt {
-        return FitReport::refuse(EngineId::Basalt, Code::EngineUnavailable, "This is a native Basalt pack: only Basalt reads a .basalt file, so no GGUF engine can be given it. Start it with Basalt. Nothing is started.");
+    if is_basalt_pack(model) && !engine.is_basalt_family() {
+        let reader = model
+            .shards
+            .first()
+            .and_then(|path| EngineId::for_native_pack_on(path, hw))
+            .unwrap_or(EngineId::Basalt);
+        return FitReport::refuse(reader, Code::EngineUnavailable, "This is a native Basalt pack: only Basalt reads a .basalt file, so no GGUF engine can be given it. Start it with Basalt. Nothing is started.");
     }
     // The same for a `.ninfer` pack: only NInfer reads it, and no GGUF engine can be given it.
     if is_ninfer_pack(model) && engine != EngineId::Ninfer {
@@ -177,7 +182,7 @@ fn check_mode(adapter: &dyn EngineAdapter, model: &ModelFiles, opts: &LaunchOpti
     if is_basalt_pack(model) {
         let support = adapter.probe_model(model, hw);
         if support.level == SupportLevel::Unsupported {
-            return FitReport::refuse(EngineId::Basalt, Code::EngineUnavailable, format!("This Basalt pack can only run where Basalt can: {}", support.reasons.join(" "))).with("detail", support.reasons.join(" "));
+            return FitReport::refuse(engine, Code::EngineUnavailable, format!("This Basalt pack can only run where Basalt can: {}", support.reasons.join(" "))).with("detail", support.reasons.join(" "));
         }
     }
     if is_ninfer_pack(model) {
@@ -275,12 +280,14 @@ pub fn estimate_with(engine: EngineId, model: &ModelFiles, opts: &LaunchOptions,
     if matches!(engine, EngineId::Strata | EngineId::Polystrata) {
         let t = crate::control::EngineTuning::for_engine(engine, opts, hw);
         effective.context = Some(crate::control::engine_context_on(preset, opts, model, hw, &t, backend.gpu_vendor(), mode.gpus.as_ref()));
+    } else if engine == EngineId::Kvmem {
+        effective.context = Some(crate::kvmem::adapter::context_for(preset, opts));
     }
     // Share context defaults, but never present llama.cpp placement as PolyStrata's decision, and never lend llama.cpp's
     // Flash Attention-aware compute reserve to an engine that does not apply that setting.
     let placement = match engine {
         EngineId::LlamaCpp => crate::llama_cpp::PlacementRule::llama_cpp(),
-        EngineId::Polystrata => crate::llama_cpp::PlacementRule::shared(false, false),
+        EngineId::Polystrata | EngineId::Kvmem => crate::llama_cpp::PlacementRule::shared(false, false),
         _ => crate::llama_cpp::PlacementRule::shared(true, true),
     };
     let resolved = crate::llama_cpp::resolve_parts_on_for(model, &effective, backend, preset, hw, mode.gpus.as_ref(), placement);
@@ -1131,6 +1138,7 @@ mod tests {
                 vram_free_mib,
                 compute_capability: Some((8, 9)),
                 driver_version: None,
+                uuid: None,
             }],
             ram_total_bytes: 32 << 30,
             ram_free_bytes: ram_free,
@@ -1354,7 +1362,7 @@ mod tests {
         use crate::hardware::Devices;
         let dir = tempfile::tempdir().unwrap();
         let m = model(&write(dir.path(), "m.gguf", &llama(8)));
-        let card = |name: &str, mib: u64, free: u64| GpuFacts { name: name.into(), vendor: GpuVendor::Nvidia, vram_total_mib: mib, vram_free_mib: Some(free), compute_capability: Some((8, 9)), driver_version: None };
+        let card = |name: &str, mib: u64, free: u64| GpuFacts { name: name.into(), vendor: GpuVendor::Nvidia, vram_total_mib: mib, vram_free_mib: Some(free), compute_capability: Some((8, 9)), driver_version: None, uuid: None };
         let two = HardwareFacts { gpus: vec![card("small", 8192, 7000), card("big", 24576, 20000)], ram_total_bytes: 32 << 30, ram_free_bytes: Some(20 << 30) };
         // the default is every card: the figures are their total, and the start is not refused for having two
         let r = run(&m, &LaunchOptions::default(), &two, Backend::Cuda12, EngineId::LlamaCpp);
@@ -1418,7 +1426,7 @@ mod tests {
         };
         // about 4.5 GiB of weights, as a real file of this header would be measured (the stub's bytes are only its header)
         m.total_bytes = 4500 << 20;
-        let card = |name: &str, mib: u64, free: u64| GpuFacts { name: name.into(), vendor: GpuVendor::Nvidia, vram_total_mib: mib, vram_free_mib: Some(free), compute_capability: Some((8, 9)), driver_version: None };
+        let card = |name: &str, mib: u64, free: u64| GpuFacts { name: name.into(), vendor: GpuVendor::Nvidia, vram_total_mib: mib, vram_free_mib: Some(free), compute_capability: Some((8, 9)), driver_version: None, uuid: None };
         // two 8 GB cards, 3 GB free each: the pair holds a longer context than one of them, and the pair is a bigger place
         let hw = HardwareFacts { gpus: vec![card("first", 8192, 4000), card("second", 8192, 4000)], ram_total_bytes: 64 << 30, ram_free_bytes: Some(48 << 30) };
         let o = LaunchOptions { tuning: Tuning { devices: Some(Devices::Auto), ..Default::default() }, ..Default::default() };
@@ -2036,7 +2044,7 @@ mod tests {
         );
         let r = check(&llama, &m, &LaunchOptions::default(), PresetId::Balanced, &h);
         assert!(!r.fits);
-        assert_eq!(r.engine, EngineId::Basalt);
+        assert_eq!(r.engine, EngineId::BasaltAda, "on an Ada card the refusal names the card's Basalt reader");
         assert!(r.message.contains("only Basalt reads a .basalt file"), "{}", r.message);
         // Basalt itself takes the pack as it is: a pack whose bytes Plinth did not publish is planned (unverified, the
         // engine decides at load). With no build installed the one thing that stops the plan is the missing build, and
@@ -2151,7 +2159,7 @@ mod tests {
 
     fn card_hw(total_mib: u64, free_mib: u64, cap: Option<(u32, u32)>, ram_free_gib: u64) -> HardwareFacts {
         HardwareFacts {
-            gpus: vec![GpuFacts { name: "Test card".into(), vendor: GpuVendor::Nvidia, vram_total_mib: total_mib, vram_free_mib: Some(free_mib), compute_capability: cap, driver_version: None }],
+            gpus: vec![GpuFacts { name: "Test card".into(), vendor: GpuVendor::Nvidia, vram_total_mib: total_mib, vram_free_mib: Some(free_mib), compute_capability: cap, driver_version: None, uuid: None }],
             ram_total_bytes: 64 << 30,
             ram_free_bytes: Some(ram_free_gib << 30),
         }

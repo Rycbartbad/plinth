@@ -1,6 +1,6 @@
 // Engines: the programs that run model files — install state, the engine chosen for the current model,
 // update notes, extra engine folders and found builds. Studio keeps only the running state; this page owns engine management.
-import { $, esc, ico, toast, bad, fmtGb, hint, ENGINE_NAME, ENGINE_BADGE, ENGINE_ICON, errorBlock, applyVars, patchBar, patchText, confirmBig, appControlNotice } from '../util.js';
+import { $, esc, ico, toast, bad, fmtGb, hint, ENGINE_NAME, ENGINE_BADGE, ENGINE_ICON, errorBlock, applyVars, patchBar, patchText, confirmBig, appControlNotice, infoButton, infoLine } from '../util.js';
 import { S, selectedCard, setCurrent, instanceBusy, notify, refresh, parseBuilds, buildRoles } from '../store.js';
 import { engUpdActions, engUpdCard, paintEngUpd, smokeHtml } from '../engupd.js';
 import { foundTestView } from '../foundtest.js';
@@ -9,7 +9,7 @@ import * as customPreview from '../custom-engine-preview.js';
 import { api } from '../api.js';
 import { H, buildText } from '../hub.js';
 import { flip } from '../motion.js';
-import { t, th, ta, raw, msgText, hasKey } from '../i18n.js';
+import { t, th, ta, raw, msgText, hasKey, sentences } from '../i18n.js';
 
 const el = () => $('[data-view=engines]');
 
@@ -20,6 +20,8 @@ const ENGINE_SUMMARY = {
   engine_note_strata: 'studio.engine_summary_strata',
   engine_note_polystrata: 'studio.engine_summary_polystrata',
   engine_note_basalt: 'studio.engine_summary_basalt',
+  engine_note_basalt_ada: 'studio.engine_summary_basalt_ada',
+  engine_note_kvmem: 'studio.engine_summary_kvmem',
 };
 function engineSummary(e) {
   const key = ENGINE_SUMMARY[e?.note?.code];
@@ -68,22 +70,33 @@ function engineRows() {
   const installing = S.engineTask?.state === 'running';
   // The card the order put first is the one to try first; its summary is never folded away (it is every card's line).
   const recommended = c ? c.engine_default || c.engines[0] : null;
-  return S.engines.map((e) => {
+  // Ada cards are the only cards Basalt-Ada (community RTX 40 build) is offered on. The backend already
+  // filters its engine_list row; this guard keeps a stale row from appearing on another card after a hardware refresh.
+  const gpus = Array.isArray(S.hw?.gpus) ? S.hw.gpus : null;
+  const primary = gpus ? (gpus.find((g) => !g.virtual_display) || gpus[0]) : null;
+  const hint = S.hw?.native_basalt_engine;
+  const adaCard = hint === 'basalt_ada' ? true : hint === 'basalt' ? false : (!gpus || String(primary?.cuda_cc || '') === '8.9');
+  return S.engines.filter((e) => e.id !== 'basalt_ada' || adaCard).map((e) => {
     const id = e.id;
+    const displayName = id === 'basalt_ada' ? (ENGINE_NAME[id] || e.name) : e.name;
     const sel = cur?.engine === id;
     // Why this engine is here, and whether it is the last fallback (the shared order in plinth-engines: the card class and the model
     // family decide, e.g. PolyStrata for a plain GGUF on an RTX 50 and Basalt for its native pack; llama.cpp is last).
     const o = (c?.engine_order || []).find((x) => x.engine === id);
-    const compatible = !c || c.engines.includes(id);
+    const compatible = !c || c.engines.includes(id) || (id === 'kvmem' && /\.gguf$/i.test(cur?.file || ''));
     // The free-RAM figure is a label, never a refusal (audit row 22): the row stays usable and the engine decides.
     const why = e.support?.level === 'unsupported' ? (e.support.reasons?.[0] || t('engines.unverified')) : !compatible ? t('engines.not_for_this_model') : '';
     const ramNote = e.ram ? th('studio.needs_about_gb_of_free', { need_gb: raw(e.ram.need_gb.toFixed(0)), GB: raw(e.ram.free_gb == null ? t('common.unknown') : `${e.ram.free_gb.toFixed(1)} GB`) }) : '';
-    // A GGUF on Basalt is converted first and runs slower than a native pack; a native .basalt pack is read as it is, no notice.
-    const gguf = id === 'basalt' && /\.gguf$/i.test(cur?.file || '');
-    const compat = gguf ? msgText({ code: 'basalt_gguf_compat' }) : '';
-    const native = gguf ? msgText(nativePackMessage(e.native_pack)) : '';
+    // A GGUF on Basalt/Basalt-Ada is converted first and runs slower than a native pack; a native .basalt pack is read as it is, no notice.
+    const gguf = (id === 'basalt' || id === 'basalt_ada') && /\.gguf$/i.test(cur?.file || '');
+    const compat = gguf ? msgText({ code: id === 'basalt_ada' ? 'basalt_ada_gguf_compat' : 'basalt_gguf_compat' }) : '';
+    const native = gguf && id === 'basalt' ? msgText(nativePackMessage(e.native_pack)) : '';
     const busy = S.engineTask?.engine === id && installing;
-    const canInstall = !e.installed && id !== 'llama_cpp' && id !== 'ninfer';
+    const canInstall = !e.installed && id !== 'llama_cpp' && id !== 'ninfer' && id !== 'kvmem';
+    // llama.cpp is not direct-installed here: its guide points to Prepare (when the current model runs on it) or to
+    // choosing a model, and to scanning existing engine folders below. Installed llama.cpp shows no guide.
+    const llamaGuide = id === 'llama_cpp' && !e.installed;
+    const llamaOnCurrent = !!cur && cur.engine === 'llama_cpp';
     const plan = installPlanLine(e);
     const detail = [
       e.note ? `<p class="t-meta">${esc(msgText(e.note))}</p>` : '',
@@ -101,7 +114,7 @@ function engineRows() {
     return `<div class="row eng-card${sel ? ' sel' : ''}" data-eng="${id}">
       <button class="eng-pick" type="button" role="radio" aria-checked="${sel}" data-action="select-engine" data-eng="${id}" ${cannotPick ? 'aria-disabled="true"' : ''}>
         <span class="thumb th-${ENGINE_BADGE[id]}">${ico(ENGINE_ICON[id])}</span>
-        <span class="grow"><span class="t-item">${esc(e.name)}</span><span class="t-meta eng-sum">${esc(engineSummary(e))}</span></span>
+        <span class="grow"><span class="t-item">${esc(displayName)}</span><span class="t-meta eng-sum">${esc(engineSummary(e))}</span>${id === 'basalt_ada' ? `<span class="t-meta eng-source">${esc(e.source_repo || 'KurrynDev13/Basalt-Ada')}</span>` : ''}</span>
       </button>
       <span class="eng-act">
         <span class="eng-badges">
@@ -109,12 +122,13 @@ function engineRows() {
           ${o?.fallback ? `<span class="badge mist">${t('studio.engine_fallback')}</span>` : ''}
           ${!compatible ? `<span class="badge mist">${t('engines.not_for_this_model_short')}</span>` : ''}
           <span class="badge ${e.support?.level === 'unsupported' ? 'rose' : e.installed ? 'sage' : 'mist'}">${ico(e.support?.level === 'unsupported' ? 'warning' : e.installed ? 'check' : 'download', true)}${e.support?.level === 'unsupported' ? t('engines.unverified') : e.installed ? t('studio.installed') : t('studio.not_installed')}</span>
+          ${detail ? infoButton(`${displayName} · ${t('hub.details')}`, `<div class="eng-detail">${detail}</div>`) : ''}
         </span>
       </span>
       ${busy ? '' : canInstall ? `<span class="eng-install">${plan ? `<span class="eng-plan-line">${plan}</span><span class="t-meta eng-unpacked-note">${esc(t('prepare.engine_install_unpacked_note'))}</span>` : ''}<button class="btn btn-outline sm" type="button" data-action="eng-install" data-eng="${id}" ${installing ? 'aria-disabled="true"' : ''}>${ico('download', true)}${t('studio.install')}</button></span>` : ''}
+      ${llamaGuide ? `<div class="notice eng-llama-guide">${ico('info')}<div class="grow"><p class="t-meta">${t('engines.llama_guide')}</p></div>${llamaOnCurrent ? `<button class="btn btn-outline sm" type="button" data-action="goto" data-to="prepare">${ico('prepare', true)}${t('engines.pointer.open_prepare')}</button>` : `<button class="btn btn-outline sm" type="button" data-action="choose-file">${ico('discover', true)}${t('common.choose_a_model')}</button>`}</div>` : ''}
       ${busy ? installProgress(e) : ''}
       ${warning}
-      ${detail ? `<details class="eng-more" data-keep="eng-${id}"${H.open.has(`keep:eng-${id}`) ? ' open' : ''}><summary class="t-meta">${t('hub.details')}</summary><div class="eng-detail">${detail}</div></details>` : ''}
     </div>`;
   }).join('') + engineInstallError();
 }
@@ -249,13 +263,8 @@ function installedBuildsCard() {
     </div>`;
   }).join('');
   return `<section class="card span-all" id="sec-enginstalled" aria-labelledby="h-enginstalled">
-    <header><h2 class="t-card" id="h-enginstalled">${t('engines.installed_builds_title')}</h2><span class="t-meta">${t('engines.installed_builds_readonly')}</span></header>
+    <header><div class="title-info"><h2 class="t-card" id="h-enginstalled">${t('engines.installed_builds_title')}</h2>${infoButton(`${t('engines.installed_builds_title')} · ${t('hub.details')}`, `<div class="eng-installed-guidance">${infoLine('terminal', th('engines.installed_builds_help'))}${infoLine('warning', th('engines.installed_builds_manual'))}${infoLine('refresh', th('engines.installed_builds_recover'))}</div>`)}</div><span class="t-meta">${t('engines.installed_builds_readonly')}</span></header>
     <div class="eng-installed">${body || `<p class="t-meta">${t('engines.installed_builds_none')}</p>`}</div>
-    <div class="eng-installed-guidance">
-      <p class="t-meta">${th('engines.installed_builds_help')}</p>
-      <p class="t-meta">${th('engines.installed_builds_manual')}</p>
-      <p class="t-meta">${th('engines.installed_builds_recover')}</p>
-    </div>
   </section>`;
 }
 
@@ -289,7 +298,7 @@ export function render() {
   const paint = () => {
     el().innerHTML = `
     <div class="page-head">
-      <div class="page-title-row"><h1 class="t-display" id="h-engines" tabindex="-1">${t('common.engines')}</h1><button class="btn btn-outline sm" type="button" data-action="custom-engine-open">${ico('search', true)}${t('engines.custom_preview_entry')}</button></div>
+      <h1 class="t-display" id="h-engines" tabindex="-1">${t('common.engines')}</h1>
       <p class="t-meta">${t('engines.intro')}</p>
     </div>
     <div class="engines-grid">
@@ -300,13 +309,18 @@ export function render() {
         <div class="engine-list" role="radiogroup" aria-label="${ta('common.engine')}">${engineRows()}</div>
         <p class="t-meta pin-end">${hint('engine')}</p>
       </section>
-      <div class="card span-all" id="custom-engine-stage">${customPreview.stageContent()}</div>
       ${installedBuildsCard()}
       ${engUpdCard('engines')}
       <section class="card span-all" aria-labelledby="h-engfolders">
         <header><h2 class="t-card" id="h-engfolders">${t('studio.engine_folders')}</h2><span class="t-meta">${t('studio.engine_folders_note')}</span></header>
         ${engineFolders()}
       </section>
+      <details class="card span-all eng-dev" data-keep="engines-dev"${H.open.has('keep:engines-dev') ? ' open' : ''}>
+        <summary class="t-card">${t('engines.developer_tools')}</summary>
+        <p class="t-meta">${t('engines.developer_tools_note')}</p>
+        <div class="chips"><button class="btn btn-outline sm" type="button" data-action="custom-engine-open">${ico('search', true)}${t('engines.custom_preview_entry')}</button></div>
+        <div id="custom-engine-stage">${customPreview.stageContent()}</div>
+      </details>
     </div>`;
   };
   // While an engine installs or a found build is tested, a re-render must not FLIP the rows: the progress line above
@@ -351,7 +365,7 @@ export const actions = {
       const plan = await api.engineInstallPlan(id);
       let confirm = false;
       if (plan.confirm?.required) {
-        if (!(await confirmBig(plan.confirm, { title: `${t('studio.install')} ${e?.name || id}`, intro: `${t('studio.this_step_has_a_lot')} ${t('prepare.engine_install_unpacked_note')}` }))) return;
+        if (!(await confirmBig(plan.confirm, { title: `${t('studio.install')} ${e?.name || id}`, intro: sentences(t('studio.this_step_has_a_lot'), t('prepare.engine_install_unpacked_note')) }))) return;
         confirm = true;
       }
       S.engineTask = { engine: id, state: 'running', pct: 0, message: t('studio.starting_the_install') };

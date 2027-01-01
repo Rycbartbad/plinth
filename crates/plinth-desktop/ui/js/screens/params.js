@@ -10,9 +10,9 @@ import { isTypedNumber, parseDraft, sameValue, markDraft, isDraft, clearDraft, h
 import { imeKeystroke } from '../compose.js';
 import { S, cardOf, card, loadLibrary } from '../store.js';
 import { H, ask, exactIdOf, fitNow, fitText, rawDetails, extraRows, ensureModels, ensureMeta, settingsOf, saveProfile, profileNameProblem, PRESET_NAME } from '../hub.js';
-import { kvOptions as kvOptionsOf, basaltPreview, engineKvWord, notesHtml, kvAccepted, kvAcceptedOptions } from '../kv.js';
+import { kvOptions as kvOptionsOf, basaltPreview, kvmemPreview, engineKvWord, notesHtml, kvAccepted, kvAcceptedOptions } from '../kv.js';
 import { api } from '../api.js';
-import { t, th, ta, raw } from '../i18n.js';
+import { paramsRule, t, th, ta, raw } from '../i18n.js';
 import { buildQueryValue, ninferDeviceBinding, ninferRingEnv, shellEnvPrefix } from '../ninfercmd.js';
 
 const el = () => $('[data-view=params]');
@@ -31,10 +31,21 @@ const T = {
 // A `.strata` pack is the Strata *native* route, which reads fewer options than the GGUF route: its catalog and its
 // accepted tuning fields are the native ones (`GET /params/catalog?native=true`).
 const nativeStrata = () => T.engine === 'strata' && /\.strata$/i.test(T.file || '');
-// The copied NInfer command is disabled on Windows (where copies use PowerShell), while the preview stays readable.
-const copyCommandDisabled = () => T.engine === 'ninfer' && onWindows();
+// The copied NInfer command is disabled on Windows (where copies use PowerShell), and KVMem's preview is a
+// placeholder template on every platform because it has no resolved package paths, backend, GPU or run folder.
+const copyCommandDisabled = () => T.engine === 'kvmem' || (T.engine === 'ninfer' && onWindows());
+const copyCommandHint = () => T.engine === 'kvmem' ? 'params.kvmem_command_template' : 'params.ninfer_command_shell';
+const isBasalt = (engine) => engine === 'basalt' || engine === 'basalt_ada';
 const PACK_ENGINE = { strata: 'strata', basalt: 'basalt', ninfer: 'ninfer' };
-const packEngineOf = (file) => PACK_ENGINE[/\.(strata|basalt|ninfer)$/i.exec(String(file || ''))?.[1]?.toLowerCase()] || '';
+const backendBasaltEngine = () => {
+  const id = S.hw?.native_basalt_engine;
+  return id === 'basalt' || id === 'basalt_ada' ? id : '';
+};
+const packEngineOf = (file) => {
+  const ext = /\.(strata|basalt|ninfer)$/i.exec(String(file || ''))?.[1]?.toLowerCase();
+  if (ext === 'basalt') return backendBasaltEngine();
+  return PACK_ENGINE[ext] || '';
+};
 const onWindows = () => /windows/i.test(String(S.hw?.os || (typeof navigator !== 'undefined' ? navigator.platform : '') || ''));
 const tuningSupport = () => TUNING_OF[!nativeStrata() || T.engine !== 'strata' ? T.engine : 'strata_native'] || {};
 
@@ -69,7 +80,9 @@ const TUNING_OF = {
   // and its request-slot count from `max-running` in the same config (the `parallel` key on v0.6.2): one instance's
   // concurrency, so the same control the other engines take; Plinth writes it only when the person set it.
   basalt: { kv: true, devices: true, parallel: true, resident_experts: true, resident_budget_gib: true, checkpoint_pool_mib: true, fit_max_tokens: true, spec: true },
+  basalt_ada: { kv: true, devices: true, parallel: true, resident_experts: true, resident_budget_gib: true, checkpoint_pool_mib: true, fit_max_tokens: true, spec: true },
   ninfer: Object.fromEntries(['parallel', 'prefill', 'drafting', 'devices', ...NINFER_FIELDS].map((k) => [k, true])),
+  kvmem: { kv: true, vram_reserve_mib: true, prefill: true, devices: true },
 };
 
 // The choices of the conversation cache precision come from the catalog (`GET /params/catalog`, the one judge the plans
@@ -257,9 +270,10 @@ function defaultsCtx(preset = T.preset) {
   // and 1024 on Low video memory (`control::context_for`). The card's `verdict.ctx` (4096 for a local/native pack card,
   // 8192 otherwise) is a *recommendation*, not the number a start writes: showing it as the value made the page and the
   // first start disagree, and a save turned the suggestion into a setting nobody made.
-  if (T.engine === 'basalt') return preset === 'low_vram' ? 1024 : 2048;
+  if (isBasalt(T.engine)) return preset === 'low_vram' ? 1024 : 2048;
   // NInfer's generated presets carry their own context length (ninfer::preset_values).
   if (T.engine === 'ninfer') return preset === 'long_context' ? 32768 : preset === 'low_vram' ? 8192 : 16384;
+  if (T.engine === 'kvmem') return preset === 'long_context' ? 131072 : preset === 'low_vram' ? 16384 : 65536;
   return recommendedCtx();
 }
 
@@ -291,7 +305,7 @@ function toFile() {
     // saving something else (an alias, a tuning field) never turns an explicit value into a slider step. A page that shows
     // Plinth's own default (nothing was touched and the file states none) writes no context at all: the start uses the
     // adapter's default for the preset, which is what the page and the preview show, and no recommendation becomes a setting.
-    context: T.touched.has('ctx') ? (Number(v.ctx) || null) : (T.keep.ctx != null ? Number(T.keep.ctx) : ((T.engine === 'basalt' || T.engine === 'ninfer') ? null : (Number(v.ctx) || null))),
+    context: T.touched.has('ctx') ? (Number(v.ctx) || null) : (T.keep.ctx != null ? Number(T.keep.ctx) : ((isBasalt(T.engine) || T.engine === 'ninfer' || T.engine === 'kvmem') ? null : (Number(v.ctx) || null))),
     alias: String(v.alias || '').trim() || null,
     embedding: !!v.embedding,
     extra_args: [...(v.extra_args || [])],
@@ -480,7 +494,10 @@ async function load() {
   T.fingerprint = r?.fingerprint || null;
   T.path = r?.path || T.problem?.path || '';
   const fileEngine = T.file_?.engine;
-  const packEngine = packEngineOf(T.file || idParts[idParts.length - 1] || '');
+  const modelFile = T.file || idParts[idParts.length - 1] || '';
+  // On a `.basalt` pack, an engine saved by the person as basalt/basalt_ada wins over the card default.
+  const savedBasalt = /\.basalt$/i.test(modelFile) && (fileEngine === 'basalt' || fileEngine === 'basalt_ada') ? fileEngine : '';
+  const packEngine = savedBasalt || packEngineOf(modelFile);
   const active = instOf();
   const inst = active?.state === 'running' ? active.engine : '';
   // Only the exact selected library row supplies its engine; another revision of the same
@@ -592,7 +609,7 @@ function fileProblem(e) {
   if (p.syntax) reason = t('params.invalid_json', { line: p.syntax[0], column: p.syntax[1] });
   else if (p.newerSchema) reason = t('params.newer_schema');
   else if (p.recoverable === false) reason = t('params.wrong_model');
-  else if (p.fingerprint) reason = t('params.invalid_values', { detail: reason.replace(/^is not valid: /, '') });
+  else if (p.fingerprint) reason = t('params.invalid_values', { detail: paramsRule(reason) || reason.replace(/^is not valid: /, '') });
   T.problem = { ...p, reason };
   T.path = T.problem.path || T.path;
   T.conflict = null;
@@ -753,9 +770,9 @@ function ctxControl(v, maxCtx, d) {
   const note = f.known ? t('params.ctx_declared', { tokens: f.declared, source: t(`params.ctx_source.${f.source}`) }) : t('params.ctx_unknown');
   // Two numbers, said apart for Basalt: the one a start writes (its own default for the preset, or the person's) and the
   // card's recommendation. The recommendation is never written by a save that did not set it.
-  const rec = T.engine === 'basalt' ? cardRecommendationCtx() : recommendedCtx();
+  const rec = isBasalt(T.engine) ? cardRecommendationCtx() : recommendedCtx();
   const own = defaultsCtx();
-  const basaltNote = T.engine === 'basalt' && rec !== own && Number(v.ctx) === own ? t('params.ctx_basalt_default', { tokens: own, recommended: rec }) : '';
+  const basaltNote = isBasalt(T.engine) && rec !== own && Number(v.ctx) === own ? t('params.ctx_basalt_default', { tokens: own, recommended: rec }) : '';
   return `<div class="ctx-set"><div class="input-row"><input class="input ctx-num" id="ctx-num" type="number" inputmode="numeric" min="${ctxFloor()}" max="${maxCtx}" step="${CTX_STEP}" value="${esc(String(v.ctx))}" data-p="ctx" ${d}><span class="ctx-unit t-meta">${t('params.unit.tokens')}</span></div><input id="p-ctx" type="range" min="${ctxFloor()}" max="${maxCtx}" step="${CTX_STEP}" value="${esc(String(v.ctx))}" data-p="ctx" aria-label="${ta('params.context')}" ${d}><p class="why" id="ctx-note">${esc(note)}</p>${basaltNote ? `<p class="why" id="ctx-default">${esc(basaltNote)}</p>` : ''}</div>`;
 }
 function setCtx(n) {
@@ -910,7 +927,7 @@ for (const k of NINFER_FIELDS) UI_KEY[`tuning.${k}`] = k;
 const GROUP_KEY = { basics: 'params.group_basics', memory: 'params.group_memory', speed: 'params.group_speed', advanced: 'params.group_advanced' };
 const ctxCeiling = () => ctxMax(T.probe, T.vals?.ctx);
 /** The lowest length the two controls can hold: Plinth's own 2,048, or Basalt's 1,024, the value its Low-vram preset writes. */
-const ctxFloor = () => (T.engine === 'basalt' ? 1024 : CTX_MIN);
+const ctxFloor = () => (isBasalt(T.engine) ? 1024 : CTX_MIN);
 /** `--rope-freq-scale` for an extension from `stated` to `target`: the raw ggml knob, 1 / factor (`llama_cpp::rope_freq_scale`). */
 const ropeFreqScale = (stated, target) => (stated / target).toFixed(6).replace(/0+$/, '').replace(/\.$/, '');
 
@@ -924,10 +941,10 @@ const ropeFreqScale = (stated, target) => (stated / target).toFixed(6).replace(/
 function ninferPreview(v, name, extra, quote) {
   const preset = T.preset || 'balanced';
   const table = {
-    balanced: { ctx: 16384, kv: 16384, host: 3072, max: 12288 },
-    long_context: { ctx: 32768, kv: 16384, host: 4096, max: 16384 },
-    low_vram: { ctx: 8192, kv: 8192, host: 2048, max: 8192 },
-  }[preset] || { ctx: 16384, kv: 16384, host: 3072, max: 12288 };
+    balanced: { ctx: 16384, kv: 16384, host: 3072 },
+    long_context: { ctx: 32768, kv: 16384, host: 4096 },
+    low_vram: { ctx: 8192, kv: 8192, host: 2048 },
+  }[preset] || { ctx: 16384, kv: 16384, host: 3072 };
   const num = (x, fallback) => (x === '' || x == null || !Number.isFinite(Number(x)) ? fallback : Number(x));
   const word = (x, fallback) => String(x ?? '').trim() || String(fallback);
   const on = (x, fallback) => (x === 'on' ? true : x === 'off' ? false : fallback);
@@ -962,15 +979,14 @@ function ninferPreview(v, name, extra, quote) {
     if (catOk('tuning.ninfer_draft_tokens')) a.push('--draft-tokens', num(v.ninfer_draft_tokens, 1));
     if (catOk('tuning.ninfer_mtp_attention_window')) a.push('--mtp-attention-window', num(v.ninfer_mtp_attention_window, 8));
   }
-  if (catOk('tuning.ninfer_default_max_tokens')) a.push('--default-max-tokens', num(v.ninfer_default_max_tokens, table.max));
-  if (catOk('tuning.ninfer_reasoning_effort')) a.push('--default-reasoning-effort', word(v.ninfer_reasoning_effort, 'none'));
+  if (catOk('tuning.ninfer_default_max_tokens')) a.push('--default-max-tokens', num(v.ninfer_default_max_tokens, ctx));
+  if (catOk('tuning.ninfer_reasoning_effort') && word(v.ninfer_reasoning_effort, '')) a.push('--default-reasoning-effort', word(v.ninfer_reasoning_effort, ''));
   if (catOk('tuning.parallel')) a.push('--max-concurrency', ringActive ? 1 : parallel);
   if (catOk('tuning.ninfer_max_shared_prefixes')) a.push('--max-shared-prefixes', ringActive ? 0 : num(v.ninfer_max_shared_prefixes, 7));
-  if (catOk('tuning.ninfer_presence_penalty')) a.push('--presence-penalty', word(v.ninfer_presence_penalty, '0'));
-  if (catOk('tuning.ninfer_temperature')) a.push('--temperature', word(v.ninfer_temperature, '0.8'));
-  if (catOk('tuning.ninfer_top_p')) a.push('--top-p', word(v.ninfer_top_p, '0.9'));
-  if (catOk('tuning.ninfer_top_k')) a.push('--top-k', num(v.ninfer_top_k, 20));
-  if (catOk('tuning.ninfer_min_p') && String(v.ninfer_min_p ?? '').trim() !== '') a.push('--min-p', word(v.ninfer_min_p, '0'));
+  // only what is set: NInfer has the values of each model itself
+  for (const [k, flag] of [['ninfer_presence_penalty', '--presence-penalty'], ['ninfer_temperature', '--temperature'], ['ninfer_top_p', '--top-p'], ['ninfer_top_k', '--top-k'], ['ninfer_min_p', '--min-p']]) {
+    if (catOk(`tuning.${k}`) && num(word(v[k], ''), '') !== '') a.push(flag, word(v[k], ''));
+  }
   if (v.ninfer_greedy === 'on' && catOk('tuning.ninfer_greedy')) a.push('--greedy');
   if (v.ninfer_structured_output === 'on' && catOk('tuning.ninfer_structured_output')) a.push('--structured-output');
   if (on(v.ninfer_derive_session_keys, true) && catOk('tuning.ninfer_derive_session_keys')) a.push('--derive-session-keys');
@@ -980,7 +996,7 @@ function ninferPreview(v, name, extra, quote) {
     a.push('--auto-long-anchors');
     if (catOk('tuning.ninfer_long_anchor_spacing')) a.push('--long-anchor-spacing', num(v.ninfer_long_anchor_spacing, 0));
   }
-  if (catOk('tuning.ninfer_thinking_budget')) a.push('--default-thinking-budget', num(v.ninfer_thinking_budget, 600));
+  if (catOk('tuning.ninfer_thinking_budget') && num(v.ninfer_thinking_budget, '') !== '') a.push('--default-thinking-budget', num(v.ninfer_thinking_budget, ''));
   const visionOn = v.ninfer_vision !== 'off' && (v.ninfer_vision === 'on' || T.probe?.vision === true);
   if (visionOn && catOk('tuning.ninfer_vision')) {
     a.push('--vision');
@@ -1031,8 +1047,9 @@ export function argv() {
   // Basalt is started with a generated config file, not an argument line (`serve --config`), so the preview shows the
   // model entry Plinth writes — the word of the conversation cache precision in the engine's own spelling — and says that
   // it is the requested value. Basalt takes no rope flags, so the YaRN extension above is not part of it.
-  if (T.engine === 'basalt') return basaltPreview(v.kv, catOk('tuning.cache_type'), v.ctx, v.parallel);
+  if (isBasalt(T.engine)) return basaltPreview(v.kv, catOk('tuning.cache_type'), v.ctx, v.parallel);
   if (T.engine === 'ninfer') return ninferPreview(v, name, extra, quote);
+  if (T.engine === 'kvmem') return kvmemPreview(name, v, extra, quote);
   const ctx = y.state === 'ok' || y.state === 'raw' ? y.target : v.ctx;
   if (!llama) {
     const a = [`${T.engine}.exe`, '--model', `"${name}"`, '--max-context', ctx];
@@ -1259,7 +1276,7 @@ export async function render() {
     const selected = ENGINE_NAME[k.selected] || k.selected;
     el().innerHTML = `
   <div class="page-head">
-    <div><p class="t-eyebrow">${esc(elName())} · ${esc(T.entry?.quant || '')} · ${esc(original)} → ${esc(selected)}</p>
+    <div><p class="t-eyebrow">${[elName(), T.entry?.quant, `${original} → ${selected}`].filter(Boolean).map(esc).join(' · ')}</p>
       <h1 class="t-display" id="h-params" tabindex="-1">${t('params.title')}</h1></div>
     <div class="chips">${link ? `<button class="btn btn-ghost sm" data-action="goto" data-to="models/downloaded">${t('params.back_models')}</button>` : `<button class="btn btn-ghost sm" data-action="goto" data-to="prepare">${t('prepare.back_to_confirmation')}</button>`}<span class="badge sand" id="params-dirty">${t('params.badge_conflict')}</span></div>
   </div>
@@ -1324,7 +1341,7 @@ export async function render() {
   const instBtn = live || busy ? `<button class="btn btn-ghost" data-action="goto" data-to="workspace">${ico('terminal', true)}${t('params.go_to_studio')}</button>` : '';
   el().innerHTML = `
   <div class="page-head">
-    <div><p class="t-eyebrow">${esc(elName())} · ${esc(T.entry?.quant || '')} · ${esc(ENGINE_NAME[T.engine] || T.engine)}</p>
+    <div><p class="t-eyebrow">${[elName(), T.entry?.quant, ENGINE_NAME[T.engine] || T.engine].filter(Boolean).map(esc).join(' · ')}</p>
       <h1 class="t-display" id="h-params" tabindex="-1">${t('params.title')}</h1></div>
     <div class="chips">${link ? `<button class="btn btn-ghost sm" data-action="goto" data-to="models/downloaded">${t('params.back_models')}</button>` : `<button class="btn btn-ghost sm" data-action="goto" data-to="prepare">${t('prepare.back_to_confirmation')}</button>`}${fileOpen ? '' : `<button class="btn btn-ghost sm" id="params-advanced-jump" data-action="params-open-file">${ico('folder', true)}${t('params.advanced_file_short')}</button>`}${resolveBtn}${stateBadge}</div>
   </div>
@@ -1383,8 +1400,9 @@ export async function render() {
         <header><h2 class="t-card" id="h-cmd">${t('tuning.launch_command')}</h2>${copyCommandDisabled() ? '' : `<button class="btn btn-pebble sm" data-action="params-copy">${ico('copy', true)}<span>${t('common.copy')}</span></button>`}</header>
         <pre class="code" tabindex="0" aria-label="${ta('tuning.launch_command')}">${esc(argv())}</pre>
         <p class="t-meta pin-end">${t('params.command_note')}</p>
-        ${copyCommandDisabled() ? `<p class="t-meta" id="params-cmd-shell">${t('params.ninfer_command_shell')}</p>` : ''}
+        ${copyCommandDisabled() ? `<p class="t-meta" id="${T.engine === 'kvmem' ? 'params-cmd-template' : 'params-cmd-shell'}">${t(copyCommandHint())}</p>` : ''}
         ${T.engine === 'polystrata' ? `<p class="t-meta" id="params-cards-note">${t('params.polystrata_cards_note')}</p>` : ''}
+        ${T.engine === 'kvmem' ? `<p class="t-meta" id="params-kvmem-note">${t('params.kvmem_note')}</p>` : ''}
         ${visionConfig()}
         ${fv ? `<p class="t-meta" id="est-engine">${ico(fv.confirmed ? 'success' : 'warning', true)}${th('tuning.engines_own_verdict', { text: fv.text })}${fv.estimated ? t('common.estimate') : ''}</p>${rawDetails('est-raw', fv.raw)}` : ''}
         ${exr.length ? `<ul class="legend">${exr.map((r) => `<li><i class="c4"></i>${esc(r[1])}<b>${gb(Number(r[2]), 2)} GB</b></li>`).join('')}</ul>` : ''}
@@ -1751,7 +1769,7 @@ export function onInput(e) {
     T.preset = box.value;
     // With no length of its own, a Basalt page shows (and its config would use) the default of the preset it just picked:
     // its own default follows the preset, so the field follows it here; a length the person set stays theirs.
-    if ((T.engine === 'basalt' || T.engine === 'ninfer') && !T.touched.has('ctx') && T.keep.ctx == null) T.vals.ctx = defaultsCtx();
+    if ((isBasalt(T.engine) || T.engine === 'ninfer') && !T.touched.has('ctx') && T.keep.ctx == null) T.vals.ctx = defaultsCtx();
     return render();
   }
   if (box.id === 'p-devices-mode') {

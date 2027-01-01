@@ -1,6 +1,7 @@
 // App state, filled from Rust commands and kept fresh by Rust events.
 import { api, listen } from './api.js';
 import { recordRun, ended, sameVersion } from './downloadreg.js';
+import { selectionRow } from './libselection.js';
 import { sameLibrary } from './libroot.js';
 import { t } from './i18n.js';
 import { toast } from './util.js';
@@ -15,8 +16,8 @@ export const S = {
   modelsFocus: null,      // a repo another screen asked the model page to open (the downloads rows' open model)
   partials: [],           // `.part.json` leftovers of runs that no longer exist (task_active, issue #130); files only
   planRead: null,         // a plan is reading a large model file: { file, part, parts, bytes_done, bytes_total, pct, message }
-  // `attachments` is what the composer has staged (see screens/chat.js), `caps` the running model's vision facts.
-  chat: { messages: [], busy: false, id: null, stats: null, early: [], attachments: [], caps: null, attachError: null },
+  // The conversation that is open (a view of screens/chat/chats.js, which replaces this one).
+  chat: { messages: [], busy: false, id: null, draft: '', attachments: [] },
   update: { state: 'idle' },   // the app's own update (settings screen, top bar chip)
   linux: null,                 // the Linux package update: { kind: 'appimage'|'deb'|'unmanaged', state, ... }
   gh: null,                    // GitHub device sign-in: { state, user_code, verification_uri, ... }
@@ -120,6 +121,42 @@ export async function loadLibrary() {
   if (await readLibrary()) notify('library');
 }
 
+const instancesScopeRoots = new WeakMap();
+let instancesScope = 0;
+
+const scopeRootOf = (i = S.instances) => instancesScopeRoots.get(i) || i.library || '';
+const setScopeRoot = (i, root) => {
+  if (root) instancesScopeRoots.set(i, root);
+  else instancesScopeRoots.delete(i);
+};
+
+/** The current library scope token: a switch or migration completion advances it, so earlier reads/actions cannot land. */
+export const instancesScopeToken = () => instancesScope;
+
+/**
+ * The active library changed: old rows, actions, logs and errors must not survive under the new library, and reads or
+ * operations started before this call must not write back. The next instances screen visit reads the new library.
+ */
+export function invalidateInstancesScope() {
+  instancesScope += 1;
+  instancesRead += 1;
+  const i = S.instances;
+  i.rows = [];
+  i.library = '';
+  i.routing = false;
+  i.routingSource = 'desktop';
+  i.refused = null;
+  i.migration = null;
+  i.loaded = false;
+  i.reading = false;
+  i.busy = null;
+  i.error = null;
+  i.opError = null;
+  i.logs = null;
+  setScopeRoot(i, S.settings?.library_root || '');
+  notify('instances');
+}
+
 export async function refresh(parts = ['instance', 'gateway', 'library', 'engines', 'engine_scan', 'settings']) {
   const jobs = {
     instance: async () => { const r = await api.status(); S.instance = r.instance; S.launchSpec = r.launch_spec; },
@@ -133,7 +170,13 @@ export async function refresh(parts = ['instance', 'gateway', 'library', 'engine
         S.current = withPackEngine(saved);
         if (saved && S.current !== saved) {
           S.settings.current_model = S.current;
-          try { await api.setSettings({ current_model: S.current }); } catch { /* corrected in memory; next selection saves it */ }
+          // Only a .basalt correction needs the backend's card hint and waits for hardware. The fixed
+          // readers (.strata/.ninfer) must still be persisted when settings arrive first; otherwise the
+          // correction would live only in memory and never reach the saved selection.
+          const needsHardware = /\.basalt$/i.test(String(saved.file || ''));
+          if (!needsHardware || backendBasaltEngine()) {
+            try { await api.setSettings({ current_model: S.current }); } catch { /* corrected in memory; next selection saves it */ }
+          }
         }
       },
     instances: () => loadInstances(),
@@ -146,21 +189,45 @@ export async function refresh(parts = ['instance', 'gateway', 'library', 'engine
   if (unknown.length) console.warn(`refresh: no job for ${unknown.join(', ')} (skipped)`);
   if (!known.length) return;
   const oldRoot = S.settings?.library_root;
+  const scopeBefore = scopeRootOf();
+  if (scopeBefore && oldRoot && !sameLibrary(scopeBefore, oldRoot)) invalidateInstancesScope();
   await Promise.all(known.map((p) => jobs[p]()));
-  if (oldRoot && oldRoot !== S.settings?.library_root) await syncDownloads().catch(() => {});
+  // Hardware and settings can arrive in either order. Once both are here, correct a legacy selection
+  // of a native pack from the backend's own card-based reader (explicit basalt/basalt_ada is kept by
+  // withPackEngine, and no hint means no rewrite at all).
+  if (S.settings && S.hw && S.current) {
+    const saved = S.settings.current_model ?? null;
+    const corrected = withPackEngine(saved);
+    if (saved && corrected !== saved) {
+      S.current = corrected;
+      S.settings.current_model = corrected;
+      try { await api.setSettings({ current_model: corrected }); } catch { /* corrected in memory; next selection saves it */ }
+    }
+  }
+  const newRoot = S.settings?.library_root;
+  const scopeAfter = scopeRootOf();
+  if (scopeAfter && newRoot && !sameLibrary(scopeAfter, newRoot)) invalidateInstancesScope();
+  if (oldRoot && newRoot && !sameLibrary(oldRoot, newRoot)) await syncDownloads().catch(() => {});
   notify('refresh');
 }
+
+let instancesRead = 0;
 
 /**
  * The instance definitions of the library (`instances_list`): every record with its live state, the last exit and the
  * store's own notes, plus whether `/v1` routes them and which switch decided that, and what the eager migration did. A
  * failure is kept on the state (`error`), never thrown at the page that asked: the page words it and offers the next
- * step.
+ * step. Only the latest read may write back or finish loading: an older answer or error settling late is ignored.
  */
 export async function loadInstances() {
   const i = S.instances;
+  const scope = instancesScope;
+  const seq = ++instancesRead;
+  if (!instancesScopeRoots.has(i)) setScopeRoot(i, i.library || S.settings?.library_root || '');
+  i.reading = true;
   try {
     const r = await api.instancesList();
+    if (scope !== instancesScope || seq !== instancesRead) return i;
     i.rows = r?.instances || [];
     i.routing = !!r?.routing?.enabled;
     // Who decided it (`desktop` or `cli`, the CLI's own spelling of the switch): the page never calls an opt-in run
@@ -170,10 +237,13 @@ export async function loadInstances() {
     i.migration = r?.migration || null;
     i.library = r?.library || '';
     i.error = null;
+    setScopeRoot(i, i.library || S.settings?.library_root || '');
   } catch (e) {
+    if (scope !== instancesScope || seq !== instancesRead) return i;
     i.error = e?.coded || { code: null };
   }
   i.loaded = true;
+  i.reading = false;
   notify('instances');
   return i;
 }
@@ -182,10 +252,14 @@ export async function loadInstances() {
 export async function loadInstanceLogs(alias, lines = 0) {
   const logs = S.instances.logs;
   if (!logs || logs.alias !== alias) return null;
+  const scope = instancesScope;
+  const current = () => scope === instancesScope && S.instances.logs === logs;
   try {
     const r = await api.instanceLogs(alias, lines);
+    if (!current()) return S.instances.logs;
     S.instances.logs = { alias, loading: false, tail: r?.tail || '', run_dir: r?.run_dir || null, lines: r?.lines || 0, error: null };
   } catch (e) {
+    if (!current()) return S.instances.logs;
     S.instances.logs = { alias, loading: false, tail: '', run_dir: null, error: e?.coded || { code: null } };
   }
   notify('instlog');
@@ -243,9 +317,25 @@ export function realFileName(card, f) {
 /** A native pack names its own engine (`.ninfer`, `.basalt`, `.strata`). A selection remembered by an older build can
  *  still say llama.cpp for one of them; correct it before the workspace draws or starts that model. */
 const NATIVE_PACK_ENGINE = { strata: 'strata', basalt: 'basalt', ninfer: 'ninfer' };
-export const packEngineOfFile = (file) => NATIVE_PACK_ENGINE[/\.(strata|basalt|ninfer)$/i.exec(String(file || ''))?.[1]?.toLowerCase()] || '';
+/** The backend's reader for a `.basalt` pack, from the card it will actually use (`best_card`).
+ *  Empty until the hardware profile (and its `native_basalt_engine`) has arrived: before that the UI
+ *  must not guess or rewrite a saved selection. */
+export const backendBasaltEngine = () => {
+  const id = S.hw?.native_basalt_engine;
+  return id === 'basalt' || id === 'basalt_ada' ? id : '';
+};
+/** A native pack's engine: the backend's card-based choice for `.basalt` (once known), the fixed reader
+ *  for `.strata`/`.ninfer`. An explicit basalt/basalt_ada choice is preserved by `withPackEngine`. */
+export const packEngineOfFile = (file) => {
+  const ext = /\.(strata|basalt|ninfer)$/i.exec(String(file || ''))?.[1]?.toLowerCase();
+  if (ext === 'basalt') return backendBasaltEngine();
+  return NATIVE_PACK_ENGINE[ext] || '';
+};
 export const withPackEngine = (sel) => {
   if (!sel || typeof sel !== 'object') return sel;
+  // A person's explicit choice between the two Basalt builds is never replaced by the card default,
+  // even when that build does not match the card (the backend then explains the refusal).
+  if (/\.basalt$/i.test(String(sel.file || '')) && (sel.engine === 'basalt' || sel.engine === 'basalt_ada')) return sel;
   const pack = packEngineOfFile(sel.file);
   if (!pack || sel.engine === pack) return sel;
   // A build chosen for the previous engine does not belong to the native pack's engine.
@@ -254,23 +344,9 @@ export const withPackEngine = (sel) => {
   return next;
 };
 
-/** The library row a selection names: only the row that holds the selection's own file id when the selection carries one
- *  (a file id names the folder too), otherwise the old repo/file/revision identity. A row that has gone since the
- *  selection was saved is not a row: no other folder of the repository, and never `main`, stands in for it. */
-export const librarySelection = (cur) => {
-  if (!cur) return null;
-  if (cur.library_id) {
-    return S.library.find((l) => l.repo === cur.repo && (l.files || []).some((f) => f.id === cur.library_id && (f.name === cur.file
-      // A selection saved for a native pack's companion (`MTP/…strata`, `Vision.strata`) still belongs to that model.
-      || (/\.strata$/i.test(cur.file || '') && /\.strata$/i.test(f.name)))));
-  }
-  return S.library.find((l) => l.repo === cur.repo
-    && (cur.revision ? l.revision === cur.revision : !l.revision || l.engine)
-    && (l.files.some((f) => f.name === cur.file)
-      // A selection saved for a native pack's companion (`MTP/…strata`, `Vision.strata`) still belongs to that model: the
-      // library row lists the pack, and the backend prepares the main pack beside it (issues #75 and #94).
-      || (/\.strata$/i.test(cur.file || '') && l.files.some((f) => /\.strata$/i.test(f.name)))));
-};
+/** The library row a selection names — the shared pure predicate lives in js/libselection.js so the workbench's
+ *  four-step strip (issue #770) can ask the same question without importing the store. */
+export const librarySelection = (cur) => selectionRow(S, cur);
 
 export function selectedCard(cur) {
   if (!cur) return null;
@@ -646,25 +722,11 @@ function adoptTask(task_id) {
     .finally(() => { adopting = null; });
 }
 
-/** One chat event applied to the pending reply (see the listener in wire()): the error, the streamed thinking and
- * answer text, the speed figures and the end mark. `done` (or an error) releases `busy`. */
-export function applyChat(p) {
-  const c = S.chat;
-  const last = c.messages[c.messages.length - 1];
-  if (!last || last.role !== 'assistant' || p.id !== c.id || (last.requestId && (last.requestId !== p.id || last.done))) return;
-  if (p.error) { last.done = true; last.failed = true; c.error = p.error; c.busy = false; notify('chat'); return; }
-  // Counts on live events are chunks. Only final usage/timings are engine figures.
-  const stats = last.stats ||= {};
-  if ((p.thinking || p.delta) && stats.ttft_ms == null && Number.isFinite(p.elapsed_ms)) stats.ttft_ms = p.elapsed_ms;
-  for (const key of ['ttft_ms', 'total_tokens', 'completion_tokens', 'prompt_tokens', 'prefill_tps', 'decode_tps', 'tokens', 'tok_s', 'elapsed_ms', 'vram_mb']) {
-    if (Number.isFinite(p[key]) && p[key] >= 0) stats[key] = p[key];
-  }
-  if (p.thinking) last.thinking = (last.thinking || '') + p.thinking;
-  if (p.delta) last.content += p.delta;
-  if (p.tok_s) c.stats = { tok_s: p.tok_s, vram_mb: p.vram_mb, tokens: p.tokens, elapsed_ms: p.elapsed_ms };
-  if (p.done) { c.busy = false; last.done = true; if (p.cancelled) last.cancelled = true; }
-  notify('chat');
-}
+/** What the chat page does with the events of its conversations (screens/chat/chats.js). They are listened to all the time: a
+ *  reply goes on while another page is open. */
+export const chatEvents = { delta() {}, saved() {}, compact() {}, tool() {}, piContext() {}, piEvicted() {} };
+/** Component install progress (`task://progress` with `kind: "pi"`), routed to js/pi-component.js. */
+export const piEvents = { progress() {} };
 
 export async function wire() {
   // The settled gateway state (a real port or a coded failure) after the async start finishes: the page may have
@@ -692,6 +754,7 @@ export async function wire() {
       return;
     }
     if (p.kind === 'import') { S.importing = p.state === 'running' ? { pct: p.pct, message: p.message || null } : null; notify('import'); return; }
+    if (p.kind === 'pi') { piEvents.progress(p); return; }
     // a plan that is reading a model file before it can be approved: shown on the prepare screen while the plan is made
     if (p.kind === 'plan') { S.planRead = p.state === 'running' ? p : null; notify('plan'); return; }
     const terminal = p.finished || p.state === 'error' || p.state === 'cancelled';
@@ -747,15 +810,12 @@ export async function wire() {
   await listen('metrics://request', (p) => { S.mon.recent.push(p); if (S.mon.recent.length > 20) S.mon.recent.shift(); notify('mrequest'); });
   // A hidden window gets no samples; when it comes back, take the last 15 minutes again.
   document.addEventListener('visibilitychange', () => { S.mon.paused = document.hidden; if (!document.hidden) syncMonitor(); });
-  await listen('chat://delta', (p) => {
-    // The command returns the request id over the same bridge the events arrive on (issue #83): an early error or
-    // first chunk can beat it. Buffer those (by id) until send() learns the id, then replay them in order; an event
-    // for no pending request — a finished or cleared conversation (issue #83) — is dropped.
-    const c = S.chat;
-    if (c.summary) { c.summary.receive(p); return; }
-    if (p.id === c.id) return applyChat(p);
-    if (c.busy && p.id && !c.id) { (c.early ||= []).push(p); return; }
-  });
+  await listen('chat://delta', (p) => chatEvents.delta(p));
+  await listen('chats://saved', (p) => chatEvents.saved(p));
+  await listen('chats://compact', (p) => chatEvents.compact(p));
+  await listen('chat://tool', (p) => chatEvents.tool(p));
+  await listen('chat://pi-context', (p) => chatEvents.piContext(p));
+  await listen('chat://pi-evicted', (p) => chatEvents.piEvicted(p));
 }
 
 export async function init() {

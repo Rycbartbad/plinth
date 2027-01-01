@@ -1,7 +1,7 @@
 // Downloaded models: what is on disk, where, whether its fingerprint is checked, and how much space is left.
-import { $, esc, ico, toast, go, tabBar, fmtGb, hint, applyVars, mediaLabel, openDlg, closeDlg, errorBlock, redrawKeepFocus, later, confirmDialog, ENGINE_NAME } from '../util.js';
+import { $, esc, ico, toast, go, tabBar, fmtGb, hint, applyVars, mediaLabel, openDlg, closeDlg, errorBlock, redrawKeepFocus, later, confirmDialog, ENGINE_NAME, infoButton, infoLine } from '../util.js';
 import { openLastGood, targetEngineFor } from '../lastgood.js';
-import { S, setCurrent, card, instanceBusy, isRunningSelection, serverLibraryRow, currentSaveMessage, realFileName } from '../store.js';
+import { S, setCurrent, card, instanceBusy, isRunningSelection, serverLibraryRow, currentSaveMessage, realFileName, sameSelection, buildKeyOf } from '../store.js';
 import { api } from '../api.js';
 import { searchFromLibrary } from './models.js';
 import { hfNotices } from './workspace.js';
@@ -30,7 +30,7 @@ const SHARD = /-(\d{5})-of-(\d{5})(?=\.[a-z0-9]+$)/i;
 
 /** The runnable entries of a row: one per model file, except a split, which is one entry (its first part, with the size
  *  of every part). A later part without its first part is not offered on its own: a start reads the first part. */
-function mainEntries(l) {
+export function mainEntries(l) {
   const all = mainFiles(l);
   const sizes = new Map();
   for (const f of all) {
@@ -253,8 +253,7 @@ function storageCards() {
     <p class="t-meta">${th('assets.library_location_you_can_change', { root })}</p>
   </section>
   <section class="card" aria-labelledby="h-dd">
-    <header><h2 class="t-card" id="h-dd">${t('assets.why_does_this_save_space')}</h2><span class="badge sage">${t('common.reuse')}</span></header>
-    <p class="t-meta">${t('assets.plinth_decides_whether_two_files')}${hint('hardlink', t('common.what_is_a_hard_link'))}</p>
+    <header><div class="title-info"><h2 class="t-card" id="h-dd">${t('assets.why_does_this_save_space')}</h2>${infoButton(t('assets.why_does_this_save_space'), `${infoLine('reuse', t('assets.plinth_decides_whether_two_files'))}${infoLine('disk', t('common.what_is_a_hard_link'))}`)}</div><span class="badge sage">${t('common.reuse')}</span></header>
     <p class="t-num">${fmtGb(S.savedGb || 0)}</p><p class="t-meta">${t('assets.space_saved_by_reuse_in')}</p>
   </section>`;
 }
@@ -282,10 +281,10 @@ export function render() {
   ${hfNotices()}
   <div class="model-space">
     <div class="model-index" aria-label="${ta('assets.object_list')}">
-      <section class="model-index-section" aria-labelledby="h-model-servers">
+      ${S.library.length || live ? `<section class="model-index-section" aria-labelledby="h-model-servers">
         <div class="section-rule"><strong id="h-model-servers">${t('assets.model_servers')}</strong><span class="t-meta">${S.instance?.state === 'running' ? th('assets.server_count_note', { n: raw(1) }) : ''}</span></div>
         ${live ? serverCardHtml(server, !!server && sel?.id === server.id) : `<div class="empty"><p class="t-meta">${t('assets.no_server')}</p></div>`}
-      </section>
+      </section>` : ''}
       <section class="model-index-section" aria-labelledby="h-model-library">
         <div class="section-rule"><strong id="h-model-library">${t('assets.model_library')}</strong><span class="t-meta">${S.libraryIndexing ? t('assets.indexing_the_library') : th('assets.library_rule_note', { total: raw(fmtGb(total)) })}</span><button class="btn btn-ghost sm" data-action="hf-check">${ico('refresh', true)}${t('assets.check_for_new_model_versions')}</button></div>
         ${S.library.length ? `<ul class="items lib-list">${S.library.map((l) => libraryRow(l, l.id === sel?.id)).join('')}</ul>`
@@ -293,7 +292,7 @@ export function render() {
       : `<div class="empty"><p class="t-item">${t('assets.the_library_is_empty')}</p><p class="t-meta">${t('assets.download_one_on_the_models')}</p><div class="chips"><button class="btn btn-primary sm" data-action="goto" data-to="models/find">${ico('discover', true)}${t('common.choose_a_model')}</button><button class="btn btn-outline sm" data-action="import-open">${ico('folder', true)}${t('common.i_already_have_model_files')}</button></div></div>`}
       </section>
     </div>
-    <div class="stack"><div class="model-space-side">${detailHtml(sel)}</div>${storageCards()}</div>
+    <div class="stack">${S.library.length ? `<div class="model-space-side">${detailHtml(sel)}</div>` : ''}${storageCards()}</div>
   </div>`;
   applyVars(el());
 }
@@ -315,7 +314,7 @@ function removeHtml() {
   const sources = p.sources || [];
   const second = RM.source && sources.length > 0;
   return `<div class="in">
-    <header class="dm-head"><div class="grow"><p class="t-meta mono">${esc(p.id)}</p><h2 class="t-section" id="dr-t">${t('assets.remove_model')}</h2></div><button class="icon-btn" data-action="rm-cancel" aria-label="${ta('common.close')}">${ico('close')}</button></header>
+    <header class="dm-head"><div class="grow"><p class="t-meta mono">${esc(p.id)}</p><h2 class="t-section" id="dr-t">${t('assets.remove_model')}</h2></div><button class="icon-btn" data-action="rm-cancel" aria-label="${ta('common.close')}" title="${ta('common.close')}">${ico('close')}</button></header>
     <div class="stack-sm">
       <ul class="items">
         <li>${ico('assets', true)}<span class="grow"><span class="t-item">${t('assets.remove_record')}</span><span class="t-meta">${th('assets.remove_record_detail', { files: raw((p.library_files || []).length), size: raw(gbs(p.library_bytes)) })}</span></span></li>
@@ -383,7 +382,7 @@ function fileDlgHtml() {
       <span class="tail"><span class="t-item">${fmtGb(e.size)}</span>${sel ? `<span class="badge sage">${ico('check', true)}${t('common.selected')}</span>` : ''}</span></button>`;
   };
   return `<div class="in">
-    <header class="dm-head"><div class="grow"><p class="t-meta mono">${esc(l.repo)}</p><h2 class="t-section" id="df-t">${t('assets.choose_a_model_file')}</h2></div><button class="icon-btn" data-action="fp-close" aria-label="${ta('common.close')}">${ico('close')}</button></header>
+    <header class="dm-head"><div class="grow"><p class="t-meta mono">${esc(l.repo)}</p><h2 class="t-section" id="df-t">${t('assets.choose_a_model_file')}</h2></div><button class="icon-btn" data-action="fp-close" aria-label="${ta('common.close')}" title="${ta('common.close')}">${ico('close')}</button></header>
     ${replacing ? `<div class="notice" id="fp-switch-note">${ico('refresh')}<div class="grow"><p class="t-item">${th('assets.switch_stops_the_running', { name: [S.instance.name || S.instance.repo, S.instance.file, S.instance.port].filter(Boolean).join(' · ') })}</p><p class="t-meta">${t('assets.the_new_model_loads_after')}</p></div></div>` : ''}
     ${FP.busy ? `<div class="notice" id="fp-busy" role="status">${ico('loader').replace('class="icon', 'class="icon spin')}<span class="grow">${t('assets.switching_and_loading')}</span></div>` : ''}
     <p class="t-meta">${t('assets.every_file_with_its_role')}</p>
@@ -535,6 +534,30 @@ export async function useFile(l, w, switching) {
     if (!revision && l.id !== `${l.repo}@main`) toast(t('models.selected_2', { name: l.name || l.repo, quant: quantOf(w.name) }), 'success');
     go('workspace');
   }
+}
+
+/** Starts one file of a library row, as the Studio would. The file that is selected there starts with the engine and the build that are
+ *  chosen for it; any other with the engine it is bound to, and never with the build of another model. A model that runs is stopped by the
+ *  backend first, and `ready` is waited for just before that. Resolves when it runs; the error is that of the start. */
+export async function startFile(l, file, ready = async () => {}) {
+  const revision = l.revision || null, library_id = revision ? null : (file.id || null);
+  if (!revision && !library_id) throw new Error(t('assets.row_not_identified'));
+  const before = S.current, same = (a, b) => a === b || sameSelection(a, b);
+  // the selection of another model would end a download
+  const free = () => { if (runActive(S.run)) throw Object.assign(new Error(t('downloads.busy')), { downloading: true }); };
+  free();
+  const selected = selectionMatches(l, file) ? before : null;
+  const engine = selected?.engine || await paramsEngineFor(l, file, revision, file.id || idOf(l.repo, file.name, revision));
+  const preset = S.settings?.presets?.[l.repo]?.[file.name] ?? null;
+  const profile = await defaultProfileFor(l.repo, file.name, engine, revision, library_id);
+  // the look for the engine can take seconds, and what was chosen in the Studio meanwhile counts
+  if (!same(S.current, before)) throw new Error(t('assets.changed'));
+  free();
+  const saved = await setCurrent(selected || { repo: l.repo, file: file.name, engine, ...(revision ? { revision } : { library_id }) }, { loadCard: false, report: false });
+  if (!saved.ok) throw new Error(currentSaveMessage(saved.error));
+  await ready();
+  if (!same(S.current, saved.selection)) throw new Error(t('assets.changed'));
+  await api.switchTo(l.repo, file.name, engine, preset, profile, revision, library_id, buildKeyOf(selected?.build) || null);
 }
 
 async function launchEngineFor(id) {

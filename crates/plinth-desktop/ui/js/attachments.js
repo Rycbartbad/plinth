@@ -2,23 +2,23 @@
 // and the finished message show. No imports and no DOM, so tools/test-chat-attachments.mjs can load this file as a data
 // URL and pin the rules without a window.
 //
-// The page reads the file locally — a picker, a drop or a paste hands it the bytes — and sends the text or a `data:`
-// URL with the message. Nothing is uploaded: the only reader is the local engine, through the gateway on this PC.
+// The page reads the file locally — a picker, a drop or a paste hands it the bytes — into a `data:` URL and hands those bytes
+// to the backend with the message, which saves them with the conversation. Nothing is uploaded: the only reader is the local engine, through the gateway on this PC.
 //
 // These limits mirror `plinth_engines::attachments` (the backend checks them again, because the bytes of a message
 // reach the request builder from here). PDF and Office files are not read in this stage: a scan is refused with the
 // sentence that says so, never sent as bytes the model cannot read.
 
-/** The four limits the composer applies before it reads a byte. */
+/** The limits the composer applies before it reads a byte. */
 export const ATTACH = {
   /** A picture's bytes on disk. */
   image_bytes: 10_000_000,
-  /** A text file's bytes on disk. */
-  text_bytes: 4_000_000,
-  /** How much of a text file is sent; the rest is left out and the model is told so. */
-  include_bytes: 256_000,
-  /** Files on one message. */
-  count: 8,
+  /** The largest picture file the composer will read into memory to inspect and shrink: 100 MB, for ordinary huge photos. */
+  image_input_bytes: 100_000_000,
+  /** The largest decoded picture the composer will draw for shrinking: 100 megapixels. */
+  image_pixels: 100_000_000,
+  /** A text file's bytes on disk, about what the store keeps of one file. One that does not fit into the context is chosen from (chat/docs.js). */
+  text_bytes: 32_000_000,
 };
 
 export const IMAGE_EXT = ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp'];
@@ -51,7 +51,7 @@ const extOf = (name) => {
 
 /** What a file is: 'image', 'text', or null when this stage does not send it (PDF, Office, audio, video, archives, SVG). */
 export function kindOf(name, mime) {
-  const m = String(mime || '').toLowerCase();
+  const m = String(mime || '').split(';')[0].trim().toLowerCase(); // without parameters such as `charset=utf-8`
   const ext = extOf(name);
   if (ext && BINARY_EXT.includes(ext)) return null;
   if (ext && IMAGE_EXT.includes(ext)) return 'image';
@@ -72,28 +72,24 @@ export function sizeLabel(bytes) {
 
 /**
  * Why one file cannot be attached, as a catalog key and its parameters (`null` when it can). `f` is the browser's
- * `File` (only `name`, `type` and `size` are read), `vision` whether the running model can see, `count` how many
- * files the message already carries.
+ * `File` (only `name`, `type` and `size` are read), `vision` whether the running model can see.
  */
-export function problemOf(f, { vision = false, count = 0 } = {}) {
+export function problemOf(f, { vision = false } = {}) {
   const name = String(f?.name || '');
   const kind = kindOf(name, f?.type);
   if (!kind) return { key: 'chat.attach_unsupported', params: { name } };
-  if (count >= ATTACH.count) return { key: 'chat.attach_too_many', params: { count: ATTACH.count } };
   const size = Number(f?.size) || 0;
   if (kind === 'image') {
     if (!vision) return { key: 'chat.pictures_need_a_vision_model', params: {} };
-    if (size > ATTACH.image_bytes) return { key: 'chat.attach_too_large', params: { name, size: sizeLabel(size), limit: sizeLabel(ATTACH.image_bytes) } };
+    // A huge file is refused before a byte is read: reading it into a data URL to shrink it is what would fill memory.
+    if (size > ATTACH.image_input_bytes) return { key: 'chat.attach_image_huge', params: { name, limit: sizeLabel(ATTACH.image_input_bytes) } };
+    // Issue #781: a picture over the send limit is not refused here. The read job makes a smaller copy of it
+    // (js/imagefit.js decides, the canvas draws) and the chip says so, with a button that sends the original instead;
+    // a picture that cannot be made smaller — an animation — is refused there, in words that say why.
   } else if (size > ATTACH.text_bytes) {
     return { key: 'chat.attach_too_large', params: { name, size: sizeLabel(size), limit: sizeLabel(ATTACH.text_bytes) } };
   }
   return null;
-}
-
-/** The list with one attachment added, or `list` itself when the message is already full. */
-export function addToList(list, att) {
-  if (!att || (list || []).length >= ATTACH.count) return list || [];
-  return [...(list || []), att];
 }
 
 /** The list without the attachment at `index` (an index that is not there changes nothing). */
@@ -102,26 +98,24 @@ export function removeAt(list, index) {
   return index >= 0 && index < l.length ? l.filter((_, i) => i !== index) : l;
 }
 
-/** Whether only the head of a text file is sent; the composer and the message then say so. */
-export const isTruncated = (a) => a?.kind === 'text' && Number(a.size) > ATTACH.include_bytes;
-
-/** The composer's preview chip: a thumbnail for a picture, the name and size for a file, and its remove button. */
+/** The composer's preview chip: a thumbnail for a picture, the name and size for a file, and its remove button.
+ *  A picture the composer made smaller (issue #781) says so in its size line and carries one more button: the original. */
 export function chipHtml(a, index, h) {
-  const face = a.kind === 'image'
+  const face = a.kind === 'image' && a.url
     ? `<img class="attach-thumb" src="${h.esc(a.url)}" alt="">`
     : `<span class="attach-glyph">${h.ico('file', true)}</span>`;
-  const cut = isTruncated(a) ? ` · ${h.esc(h.t('chat.attachment_truncated', { size: h.size(ATTACH.include_bytes) }))}` : '';
-  return `<li class="attach-chip">${face}<span class="attach-text"><span class="attach-name" title="${h.esc(a.name)}">${h.esc(a.name)}</span><span class="t-meta">${h.esc(h.size(a.size))}${cut}</span></span><button type="button" class="icon-btn attach-remove" data-action="chat-unattach" data-i="${index}" aria-label="${h.esc(h.t('chat.attach_remove_named', { name: a.name }))}">${h.ico('close', true)}</button></li>`;
+  const shrunk = a.kind === 'image' && a.shrunkFrom
+    ? `<button type="button" class="chip attach-fit" data-action="chat-attach-original" data-i="${index}" aria-label="${h.esc(h.t(a.useOriginal ? 'chat.attach_use_shrunk' : 'chat.attach_send_original'))}" title="${h.esc(h.t(a.useOriginal ? 'chat.attach_use_shrunk' : 'chat.attach_send_original'))}">${h.esc(h.t(a.useOriginal ? 'chat.attach_use_shrunk' : 'chat.attach_send_original'))}</button>`
+    : '';
+  const note = a.useOriginal ? h.t('chat.attach_original') : a.shrunkFrom ? h.t('chat.attach_shrunk_note', { from: h.size(a.shrunkFrom) }) : '';
+  const meta = note ? `${h.size(a.size)} · ${note}` : h.size(a.size);
+  const cls = `attach-chip${shrunk ? ' has-fit' : ''}`;
+  return `<li class="${cls}">${face}<span class="attach-text"><span class="attach-name" title="${h.esc(a.name)}">${h.esc(a.name)}</span><span class="t-meta">${h.esc(meta)}</span></span>${shrunk}<button type="button" class="icon-btn attach-remove" data-action="chat-unattach" data-i="${index}" aria-label="${h.esc(h.t('chat.attach_remove_named', { name: a.name }))}" title="${h.esc(h.t('chat.attach_remove_named', { name: a.name }))}">${h.ico('close', true)}</button></li>`;
 }
 
 /** The chip a finished message keeps for one attachment: the picture itself once, or the file's name and size. */
 export function messageHtml(a, h) {
-  if (a.kind === 'image') return `<img class="msg-attach-img" src="${h.esc(a.url)}" alt="${h.esc(a.name)}" title="${h.esc(a.name)}">`;
-  const cut = isTruncated(a) ? ` · ${h.esc(h.t('chat.attachment_truncated', { size: h.size(ATTACH.include_bytes) }))}` : '';
-  return `<span class="chip attach-file">${h.ico('file', true)}<span class="attach-name" title="${h.esc(a.name)}">${h.esc(a.name)}</span><span class="t-meta">${h.esc(h.size(a.size))}${cut}</span></span>`;
+  // a saved picture is a name until its bytes are here
+  if (a.kind === 'image' && a.url) return `<img class="msg-attach-img" src="${h.esc(a.url)}" alt="${h.esc(a.name)}" title="${h.esc(a.name)}">`;
+  return `<span class="chip attach-file">${h.ico('file', true)}<span class="attach-name" title="${h.esc(a.name)}">${h.esc(a.name)}</span><span class="t-meta">${h.esc(h.size(a.size))}</span></span>`;
 }
-
-/** The value one message sends: the attachment as the page holds it, without a copy of its bytes. */
-export const wire = (a) => (a.kind === 'image'
-  ? { kind: a.kind, name: a.name, size: a.size, mime: a.mime, url: a.url }
-  : { kind: a.kind, name: a.name, size: a.size, mime: a.mime, text: a.text });

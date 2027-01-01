@@ -116,13 +116,13 @@ function buildApi() {
       <p class="t-meta">${t('monitor.api_intro')}</p>
       <ul class="items">
         <li>${ico('api', true)}<span class="grow"><span class="t-item">${t('logs.address')}</span><span class="t-meta mono">${esc(base || t('app.service_not_connected'))}</span></span>${base ? `<button class="btn btn-pebble sm" data-action="copy" data-copy="${esc(base)}">${ico('copy', true)}<span>${t('common.copy')}</span></button>` : ''}</li>
-        <li>${ico('key', true)}<span class="grow"><span class="t-item">${t('monitor.keys_and_lan')}</span><span class="t-meta">${keyOn ? t('monitor.key_required_note') : t('monitor.key_settings_note')}</span></span><button class="btn btn-outline sm" data-action="goto" data-to="settings">${t('common.settings')}</button></li>
+        <li>${ico('key', true)}<span class="grow"><span class="t-item">${t('monitor.keys_and_lan')}</span><span class="t-meta">${keyOn ? t('monitor.key_required_note') : t('monitor.key_settings_note')}</span></span><button class="btn btn-outline sm" data-action="goto" data-to="settings/remote">${t('common.settings')}</button></li>
       </ul>
     </section>
     <section class="card span-all" aria-labelledby="h-api-admin">
       <header><h2 class="t-card" id="h-api-admin">${t('settings.admin_page')}</h2><span class="badge ${r?.enabled ? 'sage' : 'mist'}">${r?.enabled ? t('logs.on') : t('logs.off')}</span></header>
       <p class="t-meta">${t('monitor.web_admin_note')}</p>
-      ${adminUrl ? `<div class="hl-row"><code class="mono grow">${esc(adminUrl)}</code><button class="btn btn-pebble sm" data-action="copy" data-copy="${esc(adminUrl)}">${ico('copy', true)}<span>${t('common.copy')}</span></button><button class="btn btn-ghost sm" data-action="goto" data-to="settings">${t('monitor.manage_remote_access')}</button></div>` : `<p class="t-meta">${t('app.service_not_connected')}</p>`}
+      ${adminUrl ? `<div class="hl-row"><code class="mono grow">${esc(adminUrl)}</code><button class="btn btn-pebble sm" data-action="copy" data-copy="${esc(adminUrl)}">${ico('copy', true)}<span>${t('common.copy')}</span></button><button class="btn btn-ghost sm" data-action="goto" data-to="settings/remote">${t('monitor.manage_remote_access')}</button></div>` : `<p class="t-meta">${t('app.service_not_connected')}</p>`}
     </section>
   </div>`;
   applyVars(root);
@@ -249,7 +249,7 @@ function paint() {
   if (st !== lastModelState) { setHtml('m-pill', statePill(st)); swapIn($('#m-pill')?.firstElementChild); lastModelState = st; }
   set('m-name', m?.alias || '');
   $('#m-top .mon-speed').hidden = st === 'idle';
-  const eng = { llama_cpp: 'llama.cpp', ninfer: 'NInfer', strata: 'Strata', polystrata: 'PolyStrata', basalt: t('common.basalt_engine') }[m?.engine] || '';
+  const eng = { llama_cpp: 'llama.cpp', ninfer: 'NInfer', strata: 'Strata', polystrata: 'PolyStrata', basalt: t('common.basalt_engine'), basalt_ada: t('common.basalt_ada_engine'), kvmem: 'KVMem' }[m?.engine] || '';
   const sub = st === 'idle' ? t('monitor.start_a_model_and_its')
     : st === 'loading' ? t('monitor.is_loading_the_model_onto', { eng, state_since_ms: since(m.state_since_ms) })
     : st === 'error' ? t('monitor.the_model_isnt_running')
