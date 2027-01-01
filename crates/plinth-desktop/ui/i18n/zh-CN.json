@@ -2725,7 +2725,7 @@
   "params.resident_budget": "内存专家预算",
   "params.resident_budget_why": "最多留在内存的 GiB 数；留空由引擎决定",
   "params.checkpoint_pool": "对话 checkpoint 池",
-  "params.checkpoint_pool_why": "对话 checkpoint 共用的锁页内存（默认 4096 MiB）",
+  "params.checkpoint_pool_why": "对话 checkpoint 共用的锁页内存",
   "params.spec": "投机验证窗口",
   "params.spec_why": "验证窗口 token 数；0 关闭投机解码",
   "params.fit_max_tokens": "按上下文收紧输出",

@@ -425,6 +425,11 @@ mod tests {
         f.mtp = true;
         f.tuning = Tuning {
             cache_type: Some(CacheType::F16),
+            resident_experts: Some(true),
+            resident_budget_gib: Some(1),
+            checkpoint_pool_mib: Some(1),
+            fit_max_tokens: Some(true),
+            spec: Some(1),
             flash_attn: Some(true),
             batch: Some(128),
             threads: Some(4),
