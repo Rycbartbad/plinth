@@ -11,7 +11,7 @@ pub mod cmds;
 mod compact;
 pub(super) mod own;
 mod pi;
-mod search;
+pub(crate) mod search;
 mod tools;
 mod turn;
 #[cfg(test)]
@@ -79,6 +79,9 @@ pub struct Chats {
     /// Where tests point the search client.
     #[cfg(test)]
     pub(super) search_base: Mutex<Option<String>>,
+    /// Tests only: pause one search_config read so a test can end the call while the service is being read.
+    #[cfg(test)]
+    pub(super) search_config_gate: tokio::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
 }
 
 /// One tool call that waits for the page's decision. In memory only.
@@ -156,6 +159,8 @@ impl Chats {
             search_secrets: Default::default(),
             #[cfg(test)]
             search_base: Mutex::default(),
+            #[cfg(test)]
+            search_config_gate: tokio::sync::Mutex::new(None),
         }
     }
 
@@ -399,9 +404,13 @@ impl Chats {
 
     /// The saved search service with its key, for a turn that selected web search. `None` when there is none (or the
     /// platform has nowhere to keep the key).
-    async fn search_config(&self) -> Option<search::Config> {
+    pub(crate) async fn search_config(&self) -> Option<search::Config> {
         #[cfg(test)]
         {
+            let gate = self.search_config_gate.lock().await.take();
+            if let Some(rx) = gate {
+                let _ = rx.await;
+            }
             search::read(&self.search_secrets).ok().flatten()
         }
         #[cfg(all(not(test), windows))]
@@ -415,7 +424,7 @@ impl Chats {
     }
 
     /// Where tests point the search client; production always uses the provider's own host.
-    pub(super) fn search_base_hint(&self) -> Option<String> {
+    pub(crate) fn search_base_hint(&self) -> Option<String> {
         #[cfg(test)]
         {
             self.search_base.lock().unwrap_or_else(|p| p.into_inner()).clone()
@@ -424,6 +433,11 @@ impl Chats {
         {
             None
         }
+    }
+
+    /// How long one search request may wait for its service.
+    pub(crate) fn search_timeout(&self) -> Duration {
+        self.search_timeout
     }
 
     /// What `chats_tools_get` shows about search: never the key.
@@ -603,6 +617,21 @@ impl Page {
             log: Arc::new(move |text| app.log(&h, "error", "chat", text)),
         }
     }
+}
+
+/// Pi mode's web search request check, reused by Live's web_search tool so both refuse the same inputs.
+pub(crate) fn search_prepare_request(input: &Value, enabled: bool, available: bool) -> Result<String, String> {
+    pi::search::prepare_request(input, enabled, available)
+}
+
+/// The same post-confirmation service/key re-read as Pi mode: any provider or key change refuses the call.
+pub(crate) fn search_check_config(initial: Option<&search::Config>, fresh: Option<search::Config>) -> Result<search::Config, (String, String)> {
+    pi::search::check_config(initial, fresh)
+}
+
+/// The one web_search definition shared with Pi mode (same name, description and parameters).
+pub(crate) fn web_search_definition() -> Value {
+    tools::definitions()[0].clone()
 }
 
 /// What the Live agent bridge (`live/agent/pi.rs`) may do with Pi conversations: make or reuse one, send a turn, stop it and
